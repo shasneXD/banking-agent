@@ -1,5 +1,5 @@
-# Wire the lab voice flow
+# Amazon Connect in the Sydney lab
 
-The [draft generator](prepare_flow.py) prepends real-time analytics and Connect assistant association to a lab voice flow. [Deployment](../docs/DEPLOYMENT.md) describes choosing the knowledge base and orchestration version, enabling the session reader, and connecting the Salesforce host.
+The current Free project explicitly denied the Amazon Connect instance list through an AWS-managed service control policy. The rep desktop therefore accepts a simulated transcript and gives it a demo contact ID. See [the local run and acceptance steps](../README.md) and [the AWS inventory](../docs/DEPLOYMENT.md).
 
-Authenticate starts a fictional server-side IVR job. The backend checks a correlated mock Salesforce result. A production integration would need the bank's approved IVR and its binding from contact to verification outcome. The mock receives only opaque contact, representative, card, and operation references.
+On a project with approved Connect access, use the actual Connect ContactId and an authenticated backend transcript feed. Bind the call to the representative's authorized Connect session before accepting a workflow request. Keep the verification result and card block tied to the same contact. Confirm support for the instance, flow, and transcript feed before introducing telephony.

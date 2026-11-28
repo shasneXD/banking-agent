@@ -1,12 +1,8 @@
 """Read the current assignment and cited assistant messages for one Connect contact."""
 from functools import cached_property
-from pathlib import Path
 import os
 import re
 from urllib.parse import unquote, urlsplit
-
-POLICY = Path(__file__).resolve().parents[1] / "policies/lost-debit-card.md"
-
 
 def s3_source(url):
     """Canonicalize S3 URIs and ordinary AWS S3 HTTPS citation URLs; discard query strings."""
@@ -22,11 +18,6 @@ def s3_source(url):
     if re.fullmatch(endpoint, parts.hostname):
         return "s3://" + unquote(parts.path.lstrip("/"))
     return ""
-
-
-def demo_guidance():
-    title, paragraph = POLICY.read_text().strip().split("\n\n", 1)
-    return {"text": paragraph, "sources": [title.removeprefix("# ")], "source": "fictional policy", "suggested_actions": ["START_IVR"]}
 
 
 class Connect:

@@ -7,9 +7,53 @@ import subprocess
 import sys
 import tempfile
 import time
+from uuid import UUID
 
 import httpx
 from playwright.sync_api import expect, sync_playwright
+
+
+TRANSCRIPTS = {
+    "BLOCK_CARD": "I lost my debit card. Please block it.",
+    "BLOCK_ACCOUNT": "There's a transfer I don't recognize. Could you lock my checking account right away?",
+    "CHANGE_PHONE": "I want to add a new phone number",
+    "CHANGE_EMAIL": "My contact details are out of date. Please update my e-mail address.",
+}
+ACTIONS = tuple(TRANSCRIPTS)
+CREDIT_CARD_CANCELLATION = ("BLOCK_CARD", "I want to cancel my credit card")
+UNSUPPORTED_TRANSCRIPTS = (
+    "I'd like to ask about branch hours.",
+    "Please freeze my bank account and update my mobile number.",
+    "I want to add a second phone number.",
+)
+UNSUPPORTED_CANCELLATIONS = (
+    "I don't want to cancel my credit card.",
+    "What happens if I cancel my credit card?",
+    "Please cancel my credit card and update my email address.",
+    "I want to pay my credit card bill.",
+)
+NEXT_STEPS = {
+    "BLOCK_CARD": (
+        "Confirm which card the caller wants blocked and ask them to confirm the request. "
+        "Check the confirmation box, then select Block Card.",
+        "policies/lost-debit-card.md",
+    ),
+    "BLOCK_ACCOUNT": (
+        "Confirm that the caller wants to block training-account-0291. Explain that the block applies to the account. "
+        "After the caller confirms, check the confirmation box and select Block Account.",
+        "policies/block-account.md",
+    ),
+    "CHANGE_PHONE": (
+        "Read back +1 202-555-0148 to the caller. "
+        "After they confirm it, check the confirmation box and select Change Phone Number.",
+        "policies/change-phone-number.md",
+    ),
+    "CHANGE_EMAIL": (
+        "Read back updated-contact@example.com to the caller. "
+        "After they confirm it, check the confirmation box and select Change Email Address.",
+        "policies/change-email-address.md",
+    ),
+}
 
 
 def port():
@@ -18,49 +62,140 @@ def port():
         return sock.getsockname()[1]
 
 
-def scenario(browser, verification, block):
+def contact_flow(page, url, verification, result, action, transcript):
+    page.goto(url)
+    expect(page.get_by_role("combobox")).to_have_count(0)
+    transcript_field = page.get_by_label("Simulated caller transcript")
+    start = page.get_by_role("button", name="Start simulated contact")
+    expect(transcript_field).to_have_value("")
+    expect(start).to_be_disabled()
+    transcript_field.fill("  \n \t")
+    expect(start).to_be_disabled()
+    transcript_field.fill(transcript)
+
+    with page.expect_request(lambda req: req.url.endswith("/api/demo/contact") and req.method == "POST") as created:
+        start.click()
+    request = created.value.post_data_json
+    contact_id = request["contact_id"]
+    assert str(UUID(contact_id)) == contact_id
+    assert request["transcript"] == transcript
+    expect(page.get_by_text(transcript, exact=True)).to_be_visible()
+    expect(page.get_by_text("Mocked policy", exact=True)).to_be_visible()
+
+    token = page.evaluate("JSON.parse(sessionStorage.getItem('training-contact')).token")
+    headers = {"Authorization": f"Bearer {token}"}
+    state = page.request.get(url + "/api/contact", headers=headers).json()
+    procedure = state["procedure"]
+    assert procedure["action"] == action
+    assert state["next_step"] is None
+    if action == "BLOCK_CARD":
+        assert procedure["label"] == "Block Card"
+        expect(page.get_by_text("Card blocking procedure (fictional training policy)", exact=True)).to_be_visible()
+    verify = page.get_by_role("button", name="Authenticate", exact=True)
+    next_step = page.get_by_role("region", name="Next step after verification")
+    action_group = page.get_by_role("group", name="Requested action")
+    submit = action_group.get_by_role("button", name=procedure["label"], exact=True)
+    confirmation = action_group.get_by_role("checkbox", name=procedure["confirmation"])
+    expect(action_group.get_by_role("button")).to_have_count(1)
+    expect(verify).to_be_enabled()
+    expect(submit).to_be_disabled()
+    expect(confirmation).to_be_disabled()
+    expect(next_step).to_have_count(0)
+    if procedure.get("preview"):
+        expect(action_group.get_by_text(procedure["preview"], exact=True)).to_be_visible()
+
+    body = {"action": action, "contact_id": contact_id, "card_ref": state["card_ref"],
+            "verification_id": None, "confirmed": True}
+    early = page.request.post(url + "/api/contact/actions", headers=headers, data=body)
+    assert early.status == 409
+    verify.click()
+    expect(page.get_by_role("status").first).to_have_text("Pending")
+    expect(next_step).to_have_count(0)
+    if verification == "failed":
+        expect(page.get_by_role("status").first).to_have_text("Failed")
+        expect(submit).to_be_disabled()
+        expect(next_step).to_have_count(0)
+        return
+
+    expect(page.get_by_role("status").first).to_have_text("Authenticated")
+    expect(submit).to_be_disabled()
+    text, policy_uri = NEXT_STEPS[action]
+    expect(next_step.get_by_text(text, exact=True)).to_be_visible()
+    expect(next_step.get_by_text("Mocked Bedrock response", exact=True)).to_be_visible()
+    expect(next_step.get_by_text(policy_uri, exact=True)).to_be_visible()
+    authenticated = page.request.get(url + "/api/contact", headers=headers).json()
+    assert authenticated["next_step"] == {"action": action, "text": text,
+                                            "source": "Mocked Bedrock response", "policy_uri": policy_uri}
+    body["verification_id"] = authenticated["verification_id"]
+    cross_action = next(other for other in ACTIONS if other != action)
+    mismatch = page.request.post(url + "/api/contact/actions", headers=headers, data={**body, "action": cross_action})
+    assert mismatch.status in (403, 409)
+    unconfirmed = page.request.post(url + "/api/contact/actions", headers=headers, data={**body, "confirmed": False})
+    assert unconfirmed.status == 422
+    confirmation.check()
+    with page.expect_request(lambda req: req.url.endswith("/api/contact/actions") and req.method == "POST") as submitted:
+        submit.click()
+    assert submitted.value.post_data_json["action"] == action
+    expect(action_group.get_by_role("status")).to_have_text("Pending")
+    page.reload()
+    expect(action_group.get_by_role("status")).to_have_text(result.capitalize())
+    settled = page.request.get(url + "/api/contact", headers=headers).json()["action_status"]
+    assert settled["status"] == result
+    if result == "confirmed":
+        assert settled["receipt_id"]
+        expect(action_group.get_by_text(f"Workflow receipt · {settled['receipt_id']}", exact=True)).to_be_visible()
+        if action == "BLOCK_CARD":
+            expect(action_group.get_by_text("The simulated bank workflow confirmed the block.", exact=True)).to_be_visible()
+    else:
+        assert settled["receipt_id"] is None
+        expect(action_group.get_by_text("Workflow receipt ·", exact=False)).to_have_count(0)
+
+    unsupported_transcripts = UNSUPPORTED_TRANSCRIPTS
+    if (action, transcript) == CREDIT_CARD_CANCELLATION:
+        unsupported_transcripts += UNSUPPORTED_CANCELLATIONS
+    for unsupported in unsupported_transcripts:
+        page.get_by_role("button", name="New training call").click()
+        expect(transcript_field).to_have_value("")
+        expect(start).to_be_disabled()
+        transcript_field.fill(unsupported)
+        start.click()
+        expect(page.get_by_role("status").first).to_have_text("Not started")
+        expect(page.get_by_text("No approved policy matched this simulated contact.", exact=True)).to_be_visible()
+        expect(action_group).to_have_count(0)
+        expect(next_step).to_have_count(0)
+
+
+def scenario(browser, verification, result, cases):
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         api_port, mcp_port = port(), port()
         env = {**os.environ, "SUPPORT_PORT": str(api_port), "MCP_PORT": str(mcp_port),
                "SUPPORT_DB": str(root/"actions.db"), "MOCK_BANK_DB": str(root/"bank.db"),
-               "MOCK_DELAY_SECONDS": "0.5", "MOCK_VERIFICATION_RESULT": verification, "MOCK_BLOCK_RESULT": block}
+               "GATEWAY_URL": "", "SUPPORT_KNOWLEDGE_MODE": "local",
+               "MOCK_DELAY_SECONDS": "0.5", "MOCK_VERIFICATION_RESULT": verification,
+               "MOCK_BLOCK_RESULT": result, "MOCK_ACTION_RESULT": result}
         url = f"http://127.0.0.1:{api_port}"
         with open(root/"log", "w") as log:
             proc = subprocess.Popen([sys.executable, "-m", "support.demo"], env=env, stdout=log, stderr=log)
             try:
                 for _ in range(100):
                     try:
-                        if httpx.get(url+"/api/config", trust_env=False).is_success:
+                        config = httpx.get(url + "/api/config", trust_env=False)
+                        if config.is_success:
                             break
                     except httpx.ConnectError:
                         time.sleep(.1)
                 else:
                     raise RuntimeError((root/"log").read_text())
-                page = browser.new_page()
-                try:
-                    page.goto(url)
-                    verify = page.get_by_role("button", name="Authenticate", exact=True)
-                    submit = page.get_by_role("button", name="Block Card", exact=True)
-                    expect(verify).to_be_enabled()
-                    expect(submit).to_be_disabled()
-                    verify.click()
-                    expect(page.get_by_role("status").first).to_have_text("Pending")
-                    if verification == "failed":
-                        expect(page.get_by_role("status").first).to_have_text("Failed")
-                        expect(submit).to_be_disabled()
-                        return
-                    expect(page.get_by_role("status").first).to_have_text("Authenticated")
-                    expect(submit).to_be_disabled()
-                    page.get_by_role("checkbox").check()
-                    submit.click()
-                    expect(page.get_by_role("status").last).to_have_text("Pending")
-                    page.reload()
-                    expect(page.get_by_role("status").last).to_have_text(block.capitalize())
-                    page.get_by_role("button", name="New training call").click()
-                    expect(page.get_by_role("status").first).to_have_text("Not started")
-                finally:
-                    page.close()
+                for action, transcript in cases:
+                    page = browser.new_page()
+                    try:
+                        contact_flow(page, url, verification, result, action, transcript)
+                        outcome = result if verification == "authenticated" else "not submitted"
+                        print(f"Passed browser flow: {transcript!r} → {action}, "
+                              f"verification={verification}, action={outcome}, premature action HTTP 409")
+                    finally:
+                        page.close()
             finally:
                 # SIGINT lets uvicorn release its child process through the demo launcher's finally clause.
                 import signal
@@ -72,8 +207,11 @@ if __name__ == "__main__":
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=os.getenv("CHROMIUM_BINARY"), headless=True)
         try:
-            for verify, block in [("authenticated", "confirmed"), ("authenticated", "failed"), ("failed", "pending")]:
-                scenario(browser, verify, block)
-                print(f"Passed browser flow: verification={verify}, block={block}")
+            scenario(browser, "authenticated", "confirmed", (*TRANSCRIPTS.items(), CREDIT_CARD_CANCELLATION))
+            scenario(browser, "authenticated", "failed", (
+                ("BLOCK_CARD", TRANSCRIPTS["BLOCK_CARD"]), ("BLOCK_ACCOUNT", TRANSCRIPTS["BLOCK_ACCOUNT"]),
+                CREDIT_CARD_CANCELLATION,
+            ))
+            scenario(browser, "failed", "pending", (("CHANGE_EMAIL", TRANSCRIPTS["CHANGE_EMAIL"]), CREDIT_CARD_CANCELLATION))
         finally:
             browser.close()

@@ -8,7 +8,8 @@ export function contactApi(getToken) {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (!response.ok) {
-      const error = new Error((await response.json()).detail || 'Contact request failed');
+      const failure = await response.json().catch(() => null);
+      const error = new Error(typeof failure?.detail === 'string' ? failure.detail : 'Contact request failed');
       error.status = response.status;
       throw error;
     }

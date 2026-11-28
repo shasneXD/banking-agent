@@ -11,9 +11,9 @@ from mcp.client.streamable_http import streamable_http_client
 class GatewayAuth(httpx.Auth):
     requires_request_body = True
 
-    def __init__(self, region):
+    def __init__(self, region, *, profile=None):
         import boto3
-        self.session = boto3.Session(region_name=region)
+        self.session = boto3.Session(region_name=region, profile_name=profile)
         self.region = region
 
     def auth_flow(self, request):
@@ -32,12 +32,20 @@ class GatewayAuth(httpx.Auth):
 class WorkflowTools:
     def __init__(self, *, use_gateway=False):
         self.url = os.environ["GATEWAY_URL"] if use_gateway else os.getenv("LOCAL_MCP_URL", "http://127.0.0.1:8100/mcp")
-        self.prefix = os.environ["WORKFLOW_TARGET"] + "___" if use_gateway else ""
-        if use_gateway and urlsplit(self.url).scheme != "https":
-            raise ValueError("Use HTTPS for the gateway")
-        if not use_gateway and urlsplit(self.url).hostname not in {"localhost", "127.0.0.1", "::1"}:
+        self.prefix = ""
+        self.auth = None
+        endpoint = urlsplit(self.url)
+        if use_gateway:
+            if endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None:
+                raise ValueError("Use an HTTPS gateway URL without user credentials")
+            target = os.environ["WORKFLOW_TARGET"].strip()
+            if not target:
+                raise ValueError("WORKFLOW_TARGET must name the gateway target")
+            self.prefix = target + "___"
+            profile = os.getenv("WORKFLOW_GATEWAY_AWS_PROFILE") or os.getenv("AWS_PROFILE")
+            self.auth = GatewayAuth(os.environ["AWS_REGION"], profile=profile)
+        elif endpoint.hostname not in {"localhost", "127.0.0.1", "::1"}:
             raise ValueError("Direct MCP transport must use loopback")
-        self.auth = GatewayAuth(os.environ["AWS_REGION"]) if use_gateway else None
 
     async def call(self, tool, arguments):
         async with asyncio.timeout(12):

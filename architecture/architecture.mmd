@@ -1,17 +1,14 @@
-flowchart TD
-    Call["Amazon Connect voice contact"] --> AI["Connect AI agent assistance"]
-    S3["Approved S3 procedures"] --> KB["Bedrock Knowledge Base"]
-    AI -->|Retrieve| KB
-    KB -->|Policy passages| AI
-    AI -.->|Optional passage ranking| Rank["Bedrock reranker via read-only tool"]
-    Rank -.->|Original passage indices| AI
-    AI -->|Cited BOT message| Session["Connect assistant session"]
-    Session -->|ListMessages| API["Rep backend"]
-    API -->|Guidance and allowed actions| UI["React panel in Salesforce"]
-    UI -->|Authenticate or confirmed Block Card| API
-    API -->|Check rep and active contact| Call
-    API -->|Reserved operation ID| GW["Rep-only AgentCore Gateway"]
-    GW --> MCP["Python workflow tools"]
-    MCP --> SF["Mock Salesforce IVR and card workflows"]
-    SF -->|Correlated verification or block receipt| MCP
-    MCP -->|Workflow status through gateway| API
+flowchart LR
+    Sim["Caller and transcript · mocked"] -->|"Fictional customer words"| UI["React rep desktop · live locally"]
+    UI <-->|"Contact ID, transcript, rep token, action, confirmation, eligibility and status"| API["Python API · live locally"]
+    API <-->|"Contact and operation records"| Ledger["SQLite request ledger · live locally"]
+    API -->|"Transcript and policy lookup"| LocalPolicy["Card, account and contact-detail policies · mocked"]
+    API -->|"Transcript as the query"| KB["Bedrock Retrieve · live in Sydney"]
+    S3["S3 policy source · live in Sydney"] -->|"Four indexed fictional policies"| KB
+    KB -->|"Policy passages, managed rerank and source URI"| API
+    API <-->|"Transcript, policy passages, approved tool schemas and advisory proposal"| Model["Bedrock Mantle GPT-OSS 20B · live in Sydney"]
+    API <-->|"Procedure, opaque scope, operation and verification IDs, status and receipt"| LocalMCP["Loopback Python MCP · live locally"]
+    API <-->|"SigV4-signed MCP call and correlated status"| GW["AgentCore Gateway · banking tool path unverified"]
+    GW <-->|"MCP request and result"| RT["Python MCP on AgentCore Runtime · unverified, awaiting quota"]
+    LocalMCP <-->|"Verification and fictional banking action results"| Effects["Salesforce, IVR and banking effects · mocked"]
+    RT <-->|"Same fictional workflows when deployed · unverified"| Effects
