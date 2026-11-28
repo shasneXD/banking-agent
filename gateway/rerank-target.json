@@ -1,0 +1,16 @@
+{
+  "gatewayIdentifier": "REPLACE_WITH_READ_ONLY_ASSISTANT_GATEWAY_ID",
+  "name": "policy-ranking",
+  "targetConfiguration": {"mcp": {"lambda": {
+    "lambdaArn": "REPLACE_WITH_RERANK_LAMBDA_ARN",
+    "toolSchema": {"inlinePayload": [{
+      "name": "rerank_policy_passages",
+      "description": "Rank candidate passages from the policy Retrieve tool. Returned zero-based indices refer to the original evidence.",
+      "inputSchema": {"type": "object", "properties": {
+        "query": {"type": "string", "description": "Policy intent without customer identifiers"},
+        "passages": {"type": "array", "items": {"type": "string"}, "description": "Texts in their original Retrieve order"}
+      }, "required": ["query", "passages"]}
+    }]}
+  }}},
+  "credentialProviderConfigurations": [{"credentialProviderType": "GATEWAY_IAM_ROLE"}]
+}

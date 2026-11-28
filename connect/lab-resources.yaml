@@ -1,0 +1,25 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Associate an existing S3-backed Bedrock KB with Connect and store fictional workflow receipts.
+Parameters:
+  AssistantId: {Type: String}
+  BedrockKnowledgeBaseArn: {Type: String}
+  KnowledgeBaseAccessRoleArn: {Type: String}
+Resources:
+  PolicyAssociation:
+    Type: AWS::Wisdom::AssistantAssociation
+    Properties:
+      AssistantId: !Ref AssistantId
+      AssociationType: EXTERNAL_BEDROCK_KNOWLEDGE_BASE
+      Association:
+        ExternalBedrockKnowledgeBaseConfig:
+          AccessRoleArn: !Ref KnowledgeBaseAccessRoleArn
+          BedrockKnowledgeBaseArn: !Ref BedrockKnowledgeBaseArn
+  MockWorkflowJobs:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: pk, AttributeType: S}]
+      KeySchema: [{AttributeName: pk, KeyType: HASH}]
+Outputs:
+  AssociationId: {Value: !GetAtt PolicyAssociation.AssistantAssociationId}
+  MockJobsTable: {Value: !Ref MockWorkflowJobs}
