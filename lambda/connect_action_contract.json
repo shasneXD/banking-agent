@@ -1,0 +1,7 @@
+{
+  "action": "START_IVR_VERIFICATION",
+  "contact_id": "CONNECT_CONTACT_ID",
+  "requested_by_agent_id": "SUPPORT_AGENT_ID",
+  "correlation_id": "SHORT_LIVED_RANDOM_ID",
+  "expires_at": "RFC3339_TIMESTAMP"
+}

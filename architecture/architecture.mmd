@@ -1,0 +1,14 @@
+flowchart TD
+    Customer[Customer] --> Connect[Amazon Connect call]
+    Connect --> Transcript[Transcribe and Contact Lens transcript/context]
+    Transcript --> Assistant[Intent and guidance assistant]
+    Assistant --> KB[Bedrock Knowledge Base]
+    KB --> Assistant
+    Assistant --> Rep[Support representative UI: guidance and action buttons]
+    Rep -->|Rep clicks verify| App[Support application backend]
+    App --> IVR[Connect IVR / approved identity verification]
+    IVR -->|Verified result and correlation ID| App
+    App --> Rep
+    Assistant -->|Read-only Case lookup| Gateway[AgentCore Gateway]
+    Gateway --> Runtime[AgentCore Runtime hosting Python MCP server]
+    Runtime --> Salesforce[Salesforce sandbox APIs]

@@ -1,0 +1,13 @@
+{
+  "note": "Reference only: create the MCP target in AgentCore Gateway. Configure IAM role credentials and SigV4 signing for service bedrock-agentcore in ap-southeast-2. The exact API fields depend on the selected Gateway target configuration version.",
+  "targetName": "salesforce-mcp-target",
+  "targetProtocol": "MCP",
+  "endpoint": "https://bedrock-agentcore.ap-southeast-2.amazonaws.com/runtimes/RUNTIME_ID/invocations?qualifier=DEFAULT&accountId=ACCOUNT_ID",
+  "outboundAuthentication": {
+    "type": "GATEWAY_IAM_ROLE",
+    "roleArn": "arn:aws:iam::ACCOUNT_ID:role/AGENTCORE_GATEWAY_TARGET_ROLE",
+    "sigv4ServiceName": "bedrock-agentcore",
+    "region": "ap-southeast-2"
+  },
+  "instructions": "Use only read-only Salesforce Case tools. Never authenticate callers, authorize payments, or modify records."
+}
