@@ -1,14 +1,17 @@
 flowchart TD
-    Customer[Customer] --> Connect[Amazon Connect call]
-    Connect --> Transcript[Transcribe and Contact Lens transcript/context]
-    Transcript --> Assistant[Intent and guidance assistant]
-    Assistant --> KB[Bedrock Knowledge Base]
-    KB --> Assistant
-    Assistant --> Rep[Support representative UI: guidance and action buttons]
-    Rep -->|Rep clicks verify| App[Support application backend]
-    App --> IVR[Connect IVR / approved identity verification]
-    IVR -->|Verified result and correlation ID| App
-    App --> Rep
-    Assistant -->|Read-only Case lookup| Gateway[AgentCore Gateway]
-    Gateway --> Runtime[AgentCore Runtime hosting Python MCP server]
-    Runtime --> Salesforce[Salesforce sandbox APIs]
+    Call["Amazon Connect voice contact"] --> AI["Connect AI agent assistance"]
+    S3["Approved S3 procedures"] --> KB["Bedrock Knowledge Base"]
+    AI -->|Retrieve| KB
+    KB -->|Policy passages| AI
+    AI -.->|Optional passage ranking| Rank["Bedrock reranker via read-only tool"]
+    Rank -.->|Original passage indices| AI
+    AI -->|Cited BOT message| Session["Connect assistant session"]
+    Session -->|ListMessages| API["Rep backend"]
+    API -->|Guidance and allowed actions| UI["React panel in Salesforce"]
+    UI -->|Authenticate or confirmed Block Card| API
+    API -->|Check rep and active contact| Call
+    API -->|Reserved operation ID| GW["Rep-only AgentCore Gateway"]
+    GW --> MCP["Python workflow tools"]
+    MCP --> SF["Mock Salesforce IVR and card workflows"]
+    SF -->|Correlated verification or block receipt| MCP
+    MCP -->|Workflow status through gateway| API

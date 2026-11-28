@@ -1,0 +1,12 @@
+{
+  "gatewayIdentifier": "REPLACE_WITH_REP_ONLY_GATEWAY_ID",
+  "name": "bank-workflows",
+  "targetConfiguration": {
+    "mcp": {"mcpServer": {"endpoint": "REPLACE_WITH_ENCODED_RUNTIME_INVOCATION_URL"}}
+  },
+  "credentialProviderConfigurations": [
+    {"credentialProviderType": "GATEWAY_IAM_ROLE", "credentialProvider": {
+      "iamCredentialProvider": {"service": "bedrock-agentcore", "region": "ap-southeast-2"}
+    }}
+  ]
+}

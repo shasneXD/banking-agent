@@ -1,0 +1,13 @@
+:root {font-family: Inter, system-ui, sans-serif; color:#182f38; background:#f3f6f5; font-size:16px}
+* {box-sizing:border-box} body{margin:0} main{max-width:1060px;margin:auto;padding:0 30px 50px}
+header,.heading,.row{display:flex;align-items:center;justify-content:space-between;gap:18px}
+header{min-height:74px;border-bottom:1px solid #cbd7d5}.brand{font-weight:700}.mark{color:#087761;font-size:1.6em;vertical-align:middle;margin-right:6px}
+.mode,.contact,small{font-size:.82rem;color:#49635f}.heading{margin:34px 0}.contact{overflow-wrap:anywhere}
+h1{font-size:clamp(2rem,5vw,3.2rem);margin:0;letter-spacing:-.05em}h2{font-size:1.14rem;margin:0 0 14px}h3{font-size:.95rem;margin:0}
+section.caller,.columns section{background:#fff;border:1px solid #d5dfdc;border-radius:12px;padding:24px}
+section.caller{background:#e4efea;margin-bottom:18px}.caller h2{font-size:.85rem;color:#3a5e51}blockquote{font-size:1.25rem;margin:0}
+.columns{display:grid;grid-template-columns:1fr 1fr;gap:18px}.columns p{line-height:1.6}.row{padding:20px 0 12px}.row span{font-size:.83rem;color:#33534f}
+button{border:0;border-radius:6px;padding:10px 15px;background:#106851;color:white;font:inherit;font-size:.9rem;font-weight:600;cursor:pointer}
+button.secondary{background:white;color:#194e40;border:1px solid #a2bab0}button:disabled{color:#52625c;background:#dde4e1;cursor:default}
+button:focus-visible,input:focus-visible{outline:3px solid #1676ac;outline-offset:2px}label{display:block;font-size:.9rem;margin:0 0 12px}small{display:block;overflow-wrap:anywhere}
+[role=alert]{color:#933415}@media(max-width:700px){main{padding:0 16px 25px}.columns{grid-template-columns:1fr}.heading{flex-wrap:wrap}header{flex-wrap:wrap;gap:4px;padding:12px 0}}
