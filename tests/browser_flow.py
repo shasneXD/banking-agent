@@ -94,6 +94,7 @@ def contact_flow(page, url, verification, result, action, transcript):
     verify = page.get_by_role("button", name="Authenticate", exact=True)
     next_step = page.get_by_role("region", name="Next step after verification")
     action_group = page.get_by_role("group", name="Requested action")
+    expect(action_group.get_by_role("heading", name=procedure["procedure_name"], exact=True)).to_be_visible()
     submit = action_group.get_by_role("button", name=procedure["label"], exact=True)
     confirmation = action_group.get_by_role("checkbox", name=procedure["confirmation"])
     expect(action_group.get_by_role("button")).to_have_count(1)
@@ -165,7 +166,56 @@ def contact_flow(page, url, verification, result, action, transcript):
         expect(next_step).to_have_count(0)
 
 
-def scenario(browser, verification, result, cases):
+def procedure_metadata_flow(page, url):
+    # Exercise UI states independently of the recommendation provider.
+    procedure = None
+    status = "not_started"
+    receipt = "fixture-receipt"
+
+    def serve_state(route):
+        state = route.fetch().json()
+        state.update(procedure=procedure, verification="authenticated", verification_id="fixture-proof",
+                     allowed_actions=["BLOCK_CARD"], next_step=None,
+                     action_status={"status": status, "receipt_id": receipt if status == "confirmed" else None})
+        route.fulfill(json=state)
+
+    page.route(url + "/api/contact", serve_state)
+    page.goto(url)
+    page.get_by_label("Simulated caller transcript").fill(TRANSCRIPTS["BLOCK_CARD"])
+    page.get_by_role("button", name="Start simulated contact").click()
+    expect(page.get_by_role("status").first).to_have_text("Authenticated")
+    expect(page.get_by_text("Mocked policy", exact=True)).to_be_visible()
+    group = page.get_by_role("group", name="Requested action")
+    expect(group).to_have_count(0)
+
+    procedure = {"action": "BLOCK_CARD", "procedure_name": "Fixture procedure",
+                 "label": "Fixture action", "confirmation": "First confirmation copy", "preview": None}
+    expect(group.get_by_role("heading", name="Fixture procedure", exact=True)).to_be_visible()
+    action = group.get_by_role("button", name="Fixture action", exact=True)
+    first = group.get_by_role("checkbox", name="First confirmation copy", exact=True)
+    first.check()
+    expect(action).to_be_enabled()
+    procedure = {**procedure, "confirmation": "Revised confirmation copy"}
+    revised = group.get_by_role("checkbox", name="Revised confirmation copy", exact=True)
+    expect(revised).to_be_visible()
+    expect(revised).not_to_be_checked()
+    expect(action).to_be_disabled()
+    procedure = {**procedure, "confirmation": "First confirmation copy"}
+    expect(first).to_be_visible()
+    expect(first).not_to_be_checked()
+
+    procedure = {"action": "BLOCK_CARD", "read_only": True}
+    status = "pending"
+    expect(group.get_by_role("heading", name="Recorded action", exact=True)).to_be_visible()
+    expect(group.get_by_role("status")).to_have_text("Pending")
+    expect(group.get_by_role("button")).to_have_count(0)
+    expect(group.get_by_role("checkbox")).to_have_count(0)
+    status = "confirmed"
+    expect(group.get_by_role("status")).to_have_text("Confirmed")
+    expect(group.get_by_text(f"Workflow receipt · {receipt}", exact=True)).to_be_visible()
+
+
+def scenario(browser, verification, result, cases, *, check_metadata=False):
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         api_port, mcp_port = port(), port()
@@ -196,6 +246,13 @@ def scenario(browser, verification, result, cases):
                               f"verification={verification}, action={outcome}, premature action HTTP 409")
                     finally:
                         page.close()
+                if check_metadata:
+                    page = browser.new_page()
+                    try:
+                        procedure_metadata_flow(page, url)
+                        print("Passed browser metadata flow: missing, changed confirmation, read-only receipt")
+                    finally:
+                        page.close()
             finally:
                 # SIGINT lets uvicorn release its child process through the demo launcher's finally clause.
                 import signal
@@ -207,7 +264,8 @@ if __name__ == "__main__":
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=os.getenv("CHROMIUM_BINARY"), headless=True)
         try:
-            scenario(browser, "authenticated", "confirmed", (*TRANSCRIPTS.items(), CREDIT_CARD_CANCELLATION))
+            scenario(browser, "authenticated", "confirmed", (*TRANSCRIPTS.items(), CREDIT_CARD_CANCELLATION),
+                     check_metadata=True)
             scenario(browser, "authenticated", "failed", (
                 ("BLOCK_CARD", TRANSCRIPTS["BLOCK_CARD"]), ("BLOCK_ACCOUNT", TRANSCRIPTS["BLOCK_ACCOUNT"]),
                 CREDIT_CARD_CANCELLATION,

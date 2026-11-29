@@ -1,38 +1,92 @@
 """Approved fictional procedures and intent matching for simulated contacts."""
 
 from dataclasses import dataclass
+import json
+from pathlib import Path
 import re
+from typing import Annotated, Literal
 
-from workflows.demo_actions import DEMO_ACCOUNT_REF, DEMO_CREDIT_CARD_REF, DEMO_EMAIL, DEMO_PHONE
+from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError, field_validator
+
+from workflows.demo_actions import DEMO_ACCOUNT_REF, DEMO_CREDIT_CARD_REF, DEMO_EMAIL, DEMO_PHONE, DemoAction
+
+
+POLICY_DIR = Path(__file__).resolve().parents[1] / "policies"
+
+
+class ProcedureMetadata(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    procedure_name: Annotated[str, StringConstraints(min_length=1, max_length=120)]
+    button_label: Annotated[str, StringConstraints(min_length=1, max_length=80)]
+    confirmation_text: Annotated[str, StringConstraints(min_length=1, max_length=320)]
+    action_id: Literal["BLOCK_CARD"] | DemoAction
+
+    @field_validator("procedure_name", "button_label", "confirmation_text")
+    @classmethod
+    def display_text(cls, value):
+        if not value.isprintable() or value != value.strip():
+            raise ValueError("Procedure display text must be printable and have no outer whitespace")
+        return value
 
 
 @dataclass(frozen=True)
 class Procedure:
     action: str
-    label: str
-    confirmation: str
     transcript: str
     policy_filename: str
     preview: str | None = None
     selectable: bool = True
 
-    def public(self):
-        return {"action": self.action, "label": self.label, "confirmation": self.confirmation,
-                "preview": self.preview}
+    def public(self, metadata: ProcedureMetadata):
+        if metadata.action_id != self.action:
+            raise ValueError("Procedure metadata belongs to a different action")
+        return {"action": self.action, "label": metadata.button_label, "confirmation": metadata.confirmation_text,
+                "preview": self.preview, "procedure_name": metadata.procedure_name}
 
 
 PROCEDURES = {procedure.action: procedure for procedure in (
-    Procedure("BLOCK_CARD", "Block Card", "Customer confirmed this card should be blocked",
-              "I lost my debit card. Please block it.", "lost-debit-card.md"),
-    Procedure("CANCEL_CREDIT_CARD", "Cancel Credit Card", "Customer confirmed permanent credit card cancellation",
-              "I want to cancel my credit card", "cancel-credit-card.md", DEMO_CREDIT_CARD_REF, selectable=False),
-    Procedure("BLOCK_ACCOUNT", "Block Account", "Customer confirmed this account should be blocked",
-              "Please freeze my bank account. I don't recognize a transfer.", "block-account.md", DEMO_ACCOUNT_REF),
-    Procedure("CHANGE_PHONE", "Change Phone Number", "Customer confirmed replacing the registered phone number",
-              "Please update the phone number on my account.", "change-phone-number.md", DEMO_PHONE),
-    Procedure("CHANGE_EMAIL", "Change Email Address", "Customer confirmed this new fictional email address",
-              "I need to change the email address on my account.", "change-email-address.md", DEMO_EMAIL),
+    Procedure("BLOCK_CARD", "I lost my debit card. Please block it.", "lost-debit-card.md"),
+    Procedure("CANCEL_CREDIT_CARD", "I want to cancel my credit card", "cancel-credit-card.md",
+              DEMO_CREDIT_CARD_REF, selectable=False),
+    Procedure("BLOCK_ACCOUNT", "Please freeze my bank account. I don't recognize a transfer.", "block-account.md",
+              DEMO_ACCOUNT_REF),
+    Procedure("CHANGE_PHONE", "Please update the phone number on my account.", "change-phone-number.md", DEMO_PHONE),
+    Procedure("CHANGE_EMAIL", "I need to change the email address on my account.", "change-email-address.md", DEMO_EMAIL),
 )}
+
+
+def validate_policy_metadata(attributes, expected_action: str) -> ProcedureMetadata | None:
+    if not isinstance(attributes, dict) or not isinstance(expected_action, str):
+        return None
+    procedure = PROCEDURES.get(expected_action)
+    if procedure is None or not procedure.selectable:
+        return None
+    fields = {name: attributes[name] for name in ProcedureMetadata.model_fields if name in attributes}
+    try:
+        metadata = ProcedureMetadata.model_validate(fields)
+    except ValidationError:
+        return None
+    return metadata if metadata.action_id == expected_action else None
+
+
+def load_policy_metadata(procedure: Procedure) -> ProcedureMetadata | None:
+    path = POLICY_DIR / f"{procedure.policy_filename}.metadata.json"
+    try:
+        sidecar = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    attributes = sidecar.get("metadataAttributes") if isinstance(sidecar, dict) else None
+    if not isinstance(attributes, dict):
+        return None
+    values = {}
+    for name in ProcedureMetadata.model_fields:
+        attribute = attributes.get(name)
+        value = attribute.get("value") if isinstance(attribute, dict) else None
+        if isinstance(value, dict) and value.get("type") == "STRING":
+            values[name] = value.get("stringValue")
+    return validate_policy_metadata(values, procedure.action)
+
 
 _CARD = r"(?:debit\s+|credit\s+)?cards?"
 _DEBIT_CARD = r"debit\s+cards?"
@@ -134,6 +188,11 @@ def match_procedure(transcript):
     return PROCEDURES[matches[0]] if len(matches) == 1 else None
 
 
-def demo_scenarios():
-    return [{"action": item.action, "label": item.label, "transcript": item.transcript}
-            for item in PROCEDURES.values() if item.selectable]
+def demo_scenarios(*, include_labels=True):
+    scenarios = []
+    for item in PROCEDURES.values():
+        if item.selectable:
+            metadata = load_policy_metadata(item) if include_labels else None
+            scenarios.append({"action": item.action, "label": metadata.button_label if metadata else None,
+                              "transcript": item.transcript})
+    return scenarios

@@ -1,0 +1,8 @@
+{
+  "metadataAttributes": {
+    "procedure_name": {"value": {"type": "STRING", "stringValue": "Card Block Procedure"}},
+    "button_label": {"value": {"type": "STRING", "stringValue": "Block Card"}},
+    "confirmation_text": {"value": {"type": "STRING", "stringValue": "Customer confirmed this card should be blocked"}},
+    "action_id": {"value": {"type": "STRING", "stringValue": "BLOCK_CARD"}}
+  }
+}

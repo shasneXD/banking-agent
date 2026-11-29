@@ -17,15 +17,24 @@ from pydantic import UUID4, BaseModel, ConfigDict, StrictBool, StringConstraints
 from workflows.demo_actions import RecordedDemoAction
 
 from .connect import Connect, s3_source
+from .diagnostics import TRACE_ROUTES, request_trace, trace_contact, trace_event, trace_stage
 from .gateway import WorkflowTools
 from .knowledge import DEFAULT_TRANSCRIPT, demo_recommender, local_guidance, mock_next_step
-from .procedures import PROCEDURES, Procedure, demo_scenarios
+from .procedures import (
+    PROCEDURES, Procedure, ProcedureMetadata, demo_scenarios, load_policy_metadata, validate_policy_metadata,
+)
 from .state import DemoContact, Ledger
 
 LOG = logging.getLogger(__name__)
 ISSUER, AUDIENCE = "banking-support-host", "banking-contact-panel"
 LEGACY_PERMISSIONS = {"START_IVR", "BLOCK_CARD"}
-PERMISSIONS = LEGACY_PERMISSIONS | {action for action, procedure in PROCEDURES.items() if procedure.selectable}
+MUTATION_TOOLS = {
+    "BLOCK_CARD": "block_card",
+    "BLOCK_ACCOUNT": "apply_demo_action",
+    "CHANGE_PHONE": "apply_demo_action",
+    "CHANGE_EMAIL": "apply_demo_action",
+}
+PERMISSIONS = {"START_IVR", *MUTATION_TOOLS}
 VERIFICATION_STATUSES = {"pending", "authenticated", "failed", "expired"}
 MUTATION_STATUSES = {"pending", "confirmed", "failed"}
 PUBLIC_GUIDANCE_FIELDS = {"procedure_action", "text", "sources", "source", "suggested_actions"}
@@ -38,6 +47,7 @@ class Contact:
     session: str | None
     demo_contact: DemoContact | None
     procedure: Procedure | None
+    metadata: ProcedureMetadata | None
 
 
 class Action(BaseModel):
@@ -73,7 +83,13 @@ def cites_policy(uri, filename, *, live):
             urlsplit(uri).path.rsplit("/", 1)[-1] == filename)
 
 
-def approved_guidance(guidance, *, live):
+def policy_is_approved(uri, procedure, *, live, approved_sources):
+    if not cites_policy(uri, procedure.policy_filename, live=live):
+        return False
+    return not live or (approved_sources is not None and approved_sources.get(uri) == procedure.action)
+
+
+def approved_guidance(guidance, *, live, approved_sources=None):
     if guidance is None:
         return None
     if not isinstance(guidance, dict):
@@ -86,7 +102,7 @@ def approved_guidance(guidance, *, live):
     if (not isinstance(text, str) or not text.strip() or not isinstance(source, str) or
             not source.strip() or not isinstance(citations, list) or not all(isinstance(uri, str) for uri in citations)):
         raise ValueError("Incomplete recommendation")
-    if not any(cites_policy(uri, procedure.policy_filename, live=live) for uri in citations):
+    if not any(policy_is_approved(uri, procedure, live=live, approved_sources=approved_sources) for uri in citations):
         raise ValueError("Recommendation does not cite its approved procedure")
     result = {"procedure_action": action, "text": text, "sources": citations, "source": source}
     if guidance.get("suggested_actions") == ["START_IVR"]:
@@ -96,6 +112,9 @@ def approved_guidance(guidance, *, live):
         policy_next_step = guidance.get("policy_next_step")
         if isinstance(policy_next_step, str) and policy_next_step.strip():
             result["policy_next_step"] = policy_next_step.strip()
+    metadata = validate_policy_metadata(guidance.get("procedure_metadata"), action)
+    if metadata and (not live or len(citations) == 1):
+        result["procedure_metadata"] = metadata.model_dump()
     return result
 
 
@@ -104,6 +123,7 @@ def create_app(*, mode=None, db=None, key=None, tools=None, connect=None, recomm
     if mode not in {"demo", "connect"}:
         raise ValueError("SUPPORT_MODE must be demo or connect")
     demo = mode == "demo"
+    debug_tracing = demo and os.getenv("SUPPORT_DEBUG_TRACE") == "1"
     knowledge_mode = os.getenv("SUPPORT_KNOWLEDGE_MODE", "local") if demo else "connect"
     live_knowledge = knowledge_mode == "bedrock"
     key = key or (secrets.token_urlsafe(48) if demo else os.environ["HOST_SIGNING_SECRET"])
@@ -129,12 +149,21 @@ def create_app(*, mode=None, db=None, key=None, tools=None, connect=None, recomm
     connect = connect or Connect()
     if demo and recommend is None:
         recommend = demo_recommender()
+    provider_sources = getattr(recommend, "policy_sources", None) if live_knowledge else None
+    approved_sources = provider_sources if isinstance(provider_sources, dict) else None
     api = FastAPI(title="Banking contact assistant")
 
     def resolve_demo_contact(contact_id, transcript, provider, *, previous):
         resolution = "ready"
         try:
-            guidance = approved_guidance(provider(transcript), live=live_knowledge)
+            with trace_stage("policy_recommendation" if live_knowledge else "local_policy") as details:
+                guidance = approved_guidance(provider(transcript), live=live_knowledge, approved_sources=approved_sources)
+                if guidance is None:
+                    details["status"] = "no_match"
+                else:
+                    action = guidance["procedure_action"]
+                    details.update(status="selected" if "procedure_metadata" in guidance else "guidance_only",
+                                   policy=PROCEDURES[action].policy_filename, action=action)
         except Exception as exc:
             LOG.warning("Recommendation service unavailable (%s)", type(exc).__name__)
             resolution, guidance = "error", None
@@ -169,8 +198,22 @@ def create_app(*, mode=None, db=None, key=None, tools=None, connect=None, recomm
 
     @api.middleware("http")
     async def private_state(request, call_next):
-        response = await call_next(request)
-        if request.url.path.startswith("/api/"):
+        route = request.url.path
+        if debug_tracing and route in TRACE_ROUTES:
+            with request_trace() as trace:
+                http_status = 500
+                try:
+                    with trace_stage("fastapi_request") as details:
+                        response = await call_next(request)
+                        http_status = response.status_code
+                        details.update(http_status=http_status, status="ok" if http_status < 400 else "error")
+                    response.headers["X-Request-ID"] = trace.request_id
+                    response.headers["X-Demo-Trace"] = trace.header()
+                finally:
+                    trace.log(request.method, route, http_status)
+        else:
+            response = await call_next(request)
+        if route.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
         response.headers["Content-Security-Policy"] = "frame-ancestors " + (host_origin or "'self'")
         return response
@@ -178,9 +221,9 @@ def create_app(*, mode=None, db=None, key=None, tools=None, connect=None, recomm
     @api.get("/api/config")
     def config():
         return {"mode": mode, "mock_salesforce": True, "host_origin": host_origin,
-                "knowledge_mode": knowledge_mode,
+                "knowledge_mode": knowledge_mode, "debug_tracing": debug_tracing,
                 "workflow_transport": "gateway" if use_gateway else "loopback",
-                "demo_scenarios": [scenario for scenario in demo_scenarios()
+                "demo_scenarios": [scenario for scenario in demo_scenarios(include_labels=not live_knowledge)
                                    if scenario["action"] in supported_permissions] if demo else []}
 
     if demo:
@@ -188,7 +231,11 @@ def create_app(*, mode=None, db=None, key=None, tools=None, connect=None, recomm
         def demo_contact(body: DemoContactInput | None = None):
             contact_id = str(body.contact_id) if body else str(uuid.uuid4())
             transcript = body.transcript if body else DEFAULT_TRANSCRIPT
-            if not ledger.start_demo_contact(contact_id, transcript):
+            trace_contact(contact_id)
+            with trace_stage("contact_ledger") as details:
+                created = ledger.start_demo_contact(contact_id, transcript)
+                details["status"] = "created" if created else "duplicate"
+            if not created:
                 raise HTTPException(409, "This simulated contact already exists")
             resolve_demo_contact(contact_id, transcript, recommend, previous="resolving")
             now = int(time.time())
@@ -201,6 +248,7 @@ def create_app(*, mode=None, db=None, key=None, tools=None, connect=None, recomm
     def active(authorization: str = Header(default="")):
         scheme, _, token = authorization.partition(" ")
         if scheme.lower() != "bearer":
+            trace_event("rep_session", "denied", error="MissingSession")
             raise HTTPException(401, "A representative session is required")
         try:
             claims = jwt.decode(token, key, algorithms=["HS256"], issuer=ISSUER, audience=AUDIENCE,
@@ -213,6 +261,7 @@ def create_app(*, mode=None, db=None, key=None, tools=None, connect=None, recomm
             if claims["exp"] - claims["iat"] > (3600 if demo else 300):
                 raise ValueError()
         except (jwt.PyJWTError, TypeError, ValueError):
+            trace_event("rep_session", "denied", error="InvalidSession")
             raise HTTPException(401, "Invalid or expired representative session")
         try:
             session = None if demo else connect.assignment(scope[0], scope[1])
@@ -220,28 +269,49 @@ def create_app(*, mode=None, db=None, key=None, tools=None, connect=None, recomm
             raise HTTPException(403, "This contact is no longer assigned to you")
         except Exception:
             raise HTTPException(503, "Cannot check the active contact")
+        trace_contact(scope[0])
+        trace_event("rep_session", "authorized")
         saved = ledger.demo_contact(scope[0]) if demo else None
         if saved is not None and saved.resolution is None and not live_knowledge:
             saved = resolve_demo_contact(scope[0], saved.transcript, local_guidance, previous=None)
         procedure = PROCEDURES["BLOCK_CARD"] if not demo else None
+        metadata = load_policy_metadata(procedure) if procedure else None
         if saved is not None and saved.guidance is not None and saved.resolution == "ready":
             if live_knowledge and saved.guidance.get("live_policy") is not True:
                 # Earlier decisions could use repository text even when they carried an S3 citation.
                 saved = replace(saved, resolution="error", guidance=None)
             else:
-                procedure = PROCEDURES[saved.guidance["procedure_action"]]
-        return Contact(scope, set(claims["permissions"]) & supported_permissions, session, saved, procedure)
+                selected = saved.guidance.get("procedure_action")
+                candidate = PROCEDURES.get(selected) if isinstance(selected, str) else None
+                if candidate and selected in MUTATION_TOOLS:
+                    raw = saved.guidance.get("procedure_metadata")
+                    if live_knowledge:
+                        sources = saved.guidance.get("sources")
+                        if isinstance(sources, list) and len(sources) == 1 and policy_is_approved(
+                            sources[0], candidate, live=True, approved_sources=approved_sources,
+                        ):
+                            metadata = validate_policy_metadata(raw, selected)
+                    else:
+                        # Earlier local contacts can take their copy from the checked-in fixture.
+                        metadata = load_policy_metadata(candidate)
+                    if metadata:
+                        procedure = candidate
+        return Contact(scope, set(claims["permissions"]) & supported_permissions, session, saved, procedure, metadata)
 
     @api.get("/api/contact/guidance")
     def guidance(ctx: Contact = Depends(active)):
         if demo:
             saved = ctx.demo_contact
             if saved is None:
+                trace_event("stored_policy_guidance", "missing")
                 raise HTTPException(404, "The simulated contact is unavailable")
             if saved.resolution != "ready":
+                trace_event("stored_policy_guidance", "unavailable")
                 raise HTTPException(503, "Policy recommendation is temporarily unavailable")
             public = ({key: value for key, value in saved.guidance.items() if key in PUBLIC_GUIDANCE_FIELDS}
                       if saved.guidance is not None else None)
+            trace_event("stored_policy_guidance", "returned" if public else "no_match",
+                        action=ctx.procedure.action if ctx.procedure else None)
             return {"contact_id": ctx.scope[0], "guidance": public}
         try:
             data = connect.guidance(ctx.session)
@@ -253,7 +323,7 @@ def create_app(*, mode=None, db=None, key=None, tools=None, connect=None, recomm
         reservation = ledger.read(ctx.scope)
         verification_id, operation_id, recorded_action = reservation
         args = dict(zip(("contact_id", "rep_id", "card_ref"), ctx.scope))
-        selected_action = ctx.procedure.action if ctx.procedure else None
+        selected_action = ctx.procedure.action if ctx.procedure and ctx.metadata else None
         mutation = recorded_action or selected_action
         is_card = mutation == "BLOCK_CARD"
         verification = action_status = "not_started"
@@ -294,7 +364,8 @@ def create_app(*, mode=None, db=None, key=None, tools=None, connect=None, recomm
                         summary = action_job.get("summary")
                         if summary is not None and not isinstance(summary, str):
                             raise ValueError("Unexpected workflow summary")
-            except Exception:
+            except Exception as exc:
+                trace_event("workflow_status_check", "error", error=type(exc).__name__)
                 reachable = False
                 verification = "pending" if verification_id else "not_started"
                 action_status = "pending" if operation_id else "not_started"
@@ -315,14 +386,22 @@ def create_app(*, mode=None, db=None, key=None, tools=None, connect=None, recomm
             if verification == "authenticated" and (action_status == "not_started" or mutation in retryable):
                 allowed.add(mutation)
         authorized = allowed & ctx.permissions
+        if verification_id or operation_id:
+            trace_event("workflow_result", "checked" if reachable else "unavailable", action=mutation,
+                        verification=verification, workflow_status=action_status)
         next_step = None
         if include_next_step and demo and ctx.procedure and action_status == "not_started" and selected_action in authorized:
             try:
-                next_step = await verified_demo_guidance(ctx, verification_id)
+                with trace_stage("verified_policy_step", action=selected_action, policy=ctx.procedure.policy_filename) as details:
+                    next_step = await verified_demo_guidance(ctx, verification_id)
+                    details["status"] = "returned" if next_step else "unavailable"
             except Exception as exc:
                 LOG.warning("Verified next-step guidance unavailable (%s)", type(exc).__name__)
-        procedure = PROCEDURES[mutation] if mutation else None
-        public_procedure = procedure.public() if procedure and (procedure.selectable or operation_id) else None
+        public_procedure = None
+        if selected_action == mutation and ctx.procedure and ctx.metadata:
+            public_procedure = ctx.procedure.public(ctx.metadata)
+        elif operation_id and mutation in PROCEDURES:
+            public_procedure = {"action": mutation, "read_only": True}
         receipt_id = operation_id if action_status == "confirmed" else None
         return reservation, args, retryable, {
             "contact_id": ctx.scope[0], "card_ref": ctx.scope[2],
@@ -342,9 +421,11 @@ def create_app(*, mode=None, db=None, key=None, tools=None, connect=None, recomm
     @api.post("/api/contact/actions")
     async def act(body: Action, response: Response, ctx: Contact = Depends(active)):
         if (body.contact_id, body.card_ref) != (ctx.scope[0], ctx.scope[2]) or body.action not in ctx.permissions:
+            trace_event("action_gate", "denied", action=body.action, error="ScopeOrPermissionMismatch")
             raise HTTPException(403, "Action outside authorized contact or card scope")
         reservation, args, retryable, view = await current(ctx, include_next_step=False)
         if body.verification_id != reservation[0] or body.action not in view["allowed_actions"]:
+            trace_event("action_gate", "denied", action=body.action, error="ActionUnavailable")
             raise HTTPException(409, "Action is no longer available. Refresh the contact.")
         is_verification = body.action == "START_IVR"
         if is_verification and not demo:
@@ -355,19 +436,24 @@ def create_app(*, mode=None, db=None, key=None, tools=None, connect=None, recomm
             if not recommendation or "START_IVR" not in recommendation["suggested_actions"]:
                 raise HTTPException(409, "No current lost-card procedure for this contact")
         if not is_verification and not body.confirmed:
+            trace_event("action_gate", "denied", action=body.action, error="ConfirmationRequired")
             raise HTTPException(422, "Confirm the customer's request before submitting")
-        op_id = ledger.reserve(ctx.scope, reservation, body.action, body.action in retryable)
+        trace_event("action_gate", "authorized", action=body.action)
+        with trace_stage("operation_ledger", action=body.action) as details:
+            op_id = ledger.reserve(ctx.scope, reservation, body.action, body.action in retryable)
+            details["status"] = "reserved" if op_id else "conflict"
         if not op_id:
             raise HTTPException(409, "A request for this contact has already changed")
+        tool = "start_verification" if is_verification else MUTATION_TOOLS[body.action]
+        tool_args = {**args, "operation_id": op_id}
+        if not is_verification:
+            tool_args["verification_id"] = reservation[0]
+        if tool == "apply_demo_action":
+            tool_args["action"] = body.action
         try:
-            if is_verification:
-                await tools.call("start_verification", {**args, "operation_id": op_id})
-            elif body.action == "BLOCK_CARD":
-                await tools.call("block_card", {**args, "operation_id": op_id, "verification_id": reservation[0]})
-            else:
-                await tools.call("apply_demo_action", {
-                    **args, "action": body.action, "operation_id": op_id, "verification_id": reservation[0],
-                })
+            with trace_stage("workflow_dispatch", tool=tool, action=body.action) as details:
+                await tools.call(tool, tool_args)
+                details["status"] = "returned"
         except Exception:
             LOG.warning("Workflow submission outcome unknown. Operation %s", op_id)
         response.status_code = 202

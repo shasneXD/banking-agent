@@ -1,0 +1,92 @@
+{
+  "gatewayIdentifier": "REPLACE_WITH_REP_ONLY_GATEWAY_ID",
+  "name": "bank-workflows-lambda",
+  "targetConfiguration": {
+    "mcp": {
+      "lambda": {
+        "lambdaArn": "REPLACE_WITH_BANKING_WORKFLOWS_LAMBDA_ARN",
+        "toolSchema": {
+          "inlinePayload": [
+            {
+              "name": "start_verification",
+              "description": "Start the fictional IVR workflow with an idempotent operation ID.",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "contact_id": {"type": "string"},
+                  "rep_id": {"type": "string"},
+                  "card_ref": {"type": "string"},
+                  "operation_id": {"type": "string"}
+                },
+                "required": ["contact_id", "rep_id", "card_ref", "operation_id"]
+              }
+            },
+            {
+              "name": "block_card",
+              "description": "Submit a fictional card block with current same-contact verification.",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "contact_id": {"type": "string"},
+                  "rep_id": {"type": "string"},
+                  "card_ref": {"type": "string"},
+                  "operation_id": {"type": "string"},
+                  "verification_id": {"type": "string"}
+                },
+                "required": ["contact_id", "rep_id", "card_ref", "operation_id", "verification_id"]
+              }
+            },
+            {
+              "name": "workflow_status",
+              "description": "Read correlated results for mock verification and card-block operations.",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "contact_id": {"type": "string"},
+                  "rep_id": {"type": "string"},
+                  "card_ref": {"type": "string"},
+                  "verification_id": {"type": "string"},
+                  "block_id": {"type": "string"}
+                },
+                "required": ["contact_id", "rep_id", "card_ref"]
+              }
+            },
+            {
+              "name": "apply_demo_action",
+              "description": "Submit a fixed fictional account block, phone change, or email change after current same-contact verification.",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "contact_id": {"type": "string"},
+                  "rep_id": {"type": "string"},
+                  "card_ref": {"type": "string"},
+                  "action": {"type": "string", "description": "One of BLOCK_ACCOUNT, CHANGE_PHONE, or CHANGE_EMAIL."},
+                  "operation_id": {"type": "string"},
+                  "verification_id": {"type": "string"}
+                },
+                "required": ["contact_id", "rep_id", "card_ref", "action", "operation_id", "verification_id"]
+              }
+            },
+            {
+              "name": "demo_workflow_status",
+              "description": "Read correlated mock verification and action receipts, including historical credit card cancellation receipts.",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "contact_id": {"type": "string"},
+                  "rep_id": {"type": "string"},
+                  "card_ref": {"type": "string"},
+                  "action": {"type": "string", "description": "One of BLOCK_ACCOUNT, CHANGE_PHONE, CHANGE_EMAIL, or historical CANCEL_CREDIT_CARD."},
+                  "verification_id": {"type": "string"},
+                  "operation_id": {"type": "string"}
+                },
+                "required": ["contact_id", "rep_id", "card_ref", "action"]
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "credentialProviderConfigurations": [{"credentialProviderType": "GATEWAY_IAM_ROLE"}]
+}

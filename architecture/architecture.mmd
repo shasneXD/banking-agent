@@ -1,14 +1,49 @@
-flowchart LR
-    Sim["Caller and transcript · mocked"] -->|"Fictional customer words"| UI["React rep desktop · live locally"]
-    UI <-->|"Contact ID, transcript, rep token, action, confirmation, eligibility and status"| API["Python API · live locally"]
-    API <-->|"Contact and operation records"| Ledger["SQLite request ledger · live locally"]
-    API -->|"Transcript and policy lookup"| LocalPolicy["Card, account and contact-detail policies · mocked"]
-    API -->|"Transcript as the query"| KB["Bedrock Retrieve · live in Sydney"]
-    S3["S3 policy source · live in Sydney"] -->|"Four indexed fictional policies"| KB
-    KB -->|"Policy passages, managed rerank and source URI"| API
-    API <-->|"Transcript, policy passages, approved tool schemas and advisory proposal"| Model["Bedrock Mantle GPT-OSS 20B · live in Sydney"]
-    API <-->|"Procedure, opaque scope, operation and verification IDs, status and receipt"| LocalMCP["Loopback Python MCP · live locally"]
-    API <-->|"SigV4-signed MCP call and correlated status"| GW["AgentCore Gateway · banking tool path unverified"]
-    GW <-->|"MCP request and result"| RT["Python MCP on AgentCore Runtime · unverified, awaiting quota"]
-    LocalMCP <-->|"Verification and fictional banking action results"| Effects["Salesforce, IVR and banking effects · mocked"]
-    RT <-->|"Same fictional workflows when deployed · unverified"| Effects
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, Arial, sans-serif","fontSize":"15px","textColor":"#16263D","lineColor":"#55708A","edgeLabelBackground":"#FFFFFF"},"flowchart":{"useMaxWidth":false,"nodeSpacing":34,"rankSpacing":43,"wrappingWidth":255,"curve":"linear"}}}%%
+flowchart TB
+    CALL["Simulated caller transcript<br/>Fictional customer input"]:::mock
+    UI["React rep workspace<br/>Review, authenticate, confirm · LIVE LOCAL"]:::local
+    API["Python API · LIVE LOCAL<br/>Checks rep and contact scope,<br/>verification and explicit confirmation"]:::local
+    LEDGER[("API SQLite request ledger<br/>LIVE LOCAL")]:::store
+
+    CALL --> UI
+    UI <-->|"Contact ID, transcript, rep actions<br/>Cited guidance and validated controls"| API
+    API <-->|"Scope, guidance and operation state"| LEDGER
+
+    subgraph PROBE["Sapiens.Bedrock.Probe"]
+        S3[("Private S3 · LIVE<br/>Four fictional policies and metadata sidecars")]:::aws
+        KB["Bedrock Knowledge Base · LIVE<br/>Managed retrieval and reranking"]:::aws
+        MODEL["Bedrock Mantle · LIVE<br/>GPT-OSS 20B"]:::aws
+        S3 -->|"Index policy documents"| KB
+    end
+
+    API <-->|"Transcript query<br/>Cited excerpts and policy metadata"| KB
+    API <-->|"Transcript, policy, tool schemas<br/>Advisory proposal"| MODEL
+
+    LOCAL["Python MCP server · LOCAL OPTION<br/>Loopback Streamable HTTP"]:::local
+    LOCAL_DB[("Mock workflow receipts<br/>LOCAL SQLITE OPTION")]:::store
+    API <-->|"Scoped requests<br/>Status and confirmed receipt"| LOCAL
+    LOCAL <-->|"Mock operation records"| LOCAL_DB
+
+    subgraph LAB["Sapiens Nova Lite Lab"]
+        GW["AgentCore Gateway · LIVE<br/>IAM and per-tool authorization"]:::aws
+        FN["AWS Lambda · LIVE<br/>sapiens-banking-mock-workflows<br/>Native MCP target"]:::aws
+        RT["AgentCore Runtime · STAGED<br/>Deployment blocked by zero slots"]:::staged
+        DDB[("DynamoDB · LIVE<br/>Mock workflow receipts")]:::aws
+        GW <-->|"IAM role · InvokeFunction"| FN
+        GW -.->|"Planned IAM MCP target"| RT
+        FN <-->|"Mock operation records"| DDB
+        RT -.->|"Planned reuse"| DDB
+    end
+
+    API <-->|"Scoped MCP calls · AWS IAM / SigV4"| GW
+    SF["Salesforce and IVR · MOCKED<br/>Verification and fictional banking effects"]:::mock
+    FN <-->|"In-process mock calls"| SF
+    LOCAL <-->|"In-process mock calls"| SF
+
+    classDef local fill:#E5F7F1,stroke:#19806B,color:#123D35,stroke-width:1.5px
+    classDef aws fill:#EBF1FF,stroke:#4D6AC4,color:#20396D,stroke-width:1.5px
+    classDef store fill:#F0F4F8,stroke:#607D96,color:#263F55,stroke-width:1.5px
+    classDef staged fill:#FFF4DB,stroke:#B87515,color:#5B3A12,stroke-width:1.5px,stroke-dasharray:5 3
+    classDef mock fill:#F4ECF9,stroke:#8758A5,color:#4C2D60,stroke-width:1.5px
+    style PROBE fill:#F7F9FF,stroke:#C3D0F1,color:#20396D
+    style LAB fill:#FFFAEF,stroke:#E9CF97,color:#5B3A12

@@ -1,0 +1,8 @@
+{
+  "metadataAttributes": {
+    "procedure_name": {"value": {"type": "STRING", "stringValue": "Registered Email Address Change Procedure"}},
+    "button_label": {"value": {"type": "STRING", "stringValue": "Change Email Address"}},
+    "confirmation_text": {"value": {"type": "STRING", "stringValue": "Customer confirmed this new fictional email address"}},
+    "action_id": {"value": {"type": "STRING", "stringValue": "CHANGE_EMAIL"}}
+  }
+}

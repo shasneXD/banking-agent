@@ -1,5 +1,7 @@
 import json
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -10,13 +12,19 @@ from botocore.exceptions import ClientError
 from botocore.stub import ANY, Stubber
 
 from support.knowledge import BedrockGuidance, DEFAULT_TRANSCRIPT, NOVA_LITE, demo_recommender, local_guidance, mock_next_step
-from support.procedures import PROCEDURES, demo_scenarios, match_procedure
+from support.procedures import PROCEDURES, demo_scenarios, load_policy_metadata, match_procedure, validate_policy_metadata
 
 
 POLICY_URI = "s3://fictional-lab/training/lost-debit-card.md"
 POLICY_PREFIX = "s3://fictional-lab/training/"
 ALTERNATE_MODEL = "qwen.qwen3-coder-next"
 MANTLE_MODEL = "openai.gpt-oss-20b"
+CARD_METADATA = {
+    "procedure_name": "Card Block Procedure",
+    "button_label": "Block the selected card",
+    "confirmation_text": "The caller confirmed this card should be blocked.",
+    "action_id": "BLOCK_CARD",
+}
 
 
 class KnowledgeTests(unittest.TestCase):
@@ -31,7 +39,7 @@ class KnowledgeTests(unittest.TestCase):
         self.addCleanup(self.nova_stub.deactivate)
 
     def stub_retrieve(self, results, mode="MANAGED", *, transcript=DEFAULT_TRANSCRIPT, multi_policy=False):
-        search = {"numberOfResults": 5, "rerankingModelType": mode}
+        search = {"numberOfResults": 12 if multi_policy else 5, "rerankingModelType": mode}
         if multi_policy:
             search["filter"] = {"in": {
                 "key": "_source_uri", "value": [
@@ -47,8 +55,11 @@ class KnowledgeTests(unittest.TestCase):
         })
 
     @staticmethod
-    def passage(uri, text):
-        return {"location": {"type": "S3", "s3Location": {"uri": uri}}, "content": {"type": "TEXT", "text": text}}
+    def passage(uri, text, metadata=None):
+        result = {"location": {"type": "S3", "s3Location": {"uri": uri}}, "content": {"type": "TEXT", "text": text}}
+        if metadata is not None:
+            result["metadata"] = metadata
+        return result
 
     def stub_converse(self, content, expected, *, stop="tool_use", model_id=NOVA_LITE):
         self.nova_stub.add_response("converse", {
@@ -153,7 +164,7 @@ class KnowledgeTests(unittest.TestCase):
                 }},
                 {"toolSpec": {
                     "name": "apply_demo_action",
-                    "description": "Recommend one fictional procedure from these retrieved policies: Change Email Address.",
+                    "description": "Recommend one fictional procedure using an offered action ID and its matching policy excerpt.",
                     "inputSchema": {"json": {
                         "type": "object", "properties": {"action": {"type": "string", "enum": ["CHANGE_EMAIL"]}},
                         "required": ["action"],
@@ -168,6 +179,48 @@ class KnowledgeTests(unittest.TestCase):
             "sources": [email_uri], "source": "Bedrock KB · Nova Lite", "procedure_action": "CHANGE_EMAIL",
             "policy_next_step": email_next_step,
         })
+        self.kb_stub.assert_no_pending_responses()
+        self.nova_stub.assert_no_pending_responses()
+
+    def test_selected_s3_metadata_requires_agreement_across_all_of_its_hits(self):
+        email = PROCEDURES["CHANGE_EMAIL"]
+        email_uri = POLICY_PREFIX + email.policy_filename
+        regional_uri = "https://fictional-lab.s3.ap-southeast-2.amazonaws.com/training/lost-debit-card.md"
+        self.stub_retrieve([
+            self.passage(email_uri, "Verify the caller first for email changes.", {"action_id": "WRONG"}),
+            self.passage(POLICY_URI, "Verify the caller through the IVR.", {**CARD_METADATA, "_source_uri": POLICY_URI}),
+            self.passage(regional_uri, "A separate unmarked reference excerpt.", {**CARD_METADATA, "_source_uri": regional_uri}),
+        ], multi_policy=True)
+        self.stub_converse([self.tool_response("block_card", {})], {"messages": ANY, "toolConfig": ANY})
+        recommend = BedrockGuidance(self.kb, self.nova, "ABCDE01234", policy_prefix=POLICY_PREFIX)
+        result = recommend(DEFAULT_TRANSCRIPT)
+        self.assertEqual(result["sources"], [POLICY_URI])
+        self.assertEqual(result["procedure_action"], "BLOCK_CARD")
+        self.assertEqual(result["procedure_metadata"], CARD_METADATA)
+
+    def test_invalid_wrong_source_and_conflicting_metadata_keep_only_advisory(self):
+        email_uri = POLICY_PREFIX + PROCEDURES["CHANGE_EMAIL"].policy_filename
+        initial = "Verify the caller through the IVR."
+        unrelated = self.passage(email_uri, "Verify before changing the email.", CARD_METADATA)
+        cases = {
+            "missing": [self.passage(POLICY_URI, initial), unrelated],
+            "malformed": [self.passage(POLICY_URI, initial, {**CARD_METADATA, "button_label": True})],
+            "wrong action": [self.passage(POLICY_URI, initial, {**CARD_METADATA, "action_id": "CHANGE_EMAIL"})],
+            "missing copy": [self.passage(POLICY_URI, initial, CARD_METADATA), self.passage(POLICY_URI, "")],
+            "conflicting copy": [self.passage(POLICY_URI, initial, CARD_METADATA), self.passage(
+                POLICY_URI, "Unmarked reference excerpt.", {**CARD_METADATA, "button_label": "Other label"}
+            )],
+        }
+        recommend = BedrockGuidance(self.kb, self.nova, "ABCDE01234", policy_prefix=POLICY_PREFIX)
+        with patch("support.knowledge.load_policy_metadata", side_effect=AssertionError("local metadata read")):
+            for case, hits in cases.items():
+                with self.subTest(case=case):
+                    self.stub_retrieve(hits, multi_policy=True)
+                    self.stub_converse([self.tool_response("block_card", {})], {"messages": ANY, "toolConfig": ANY})
+                    self.assertEqual(recommend(DEFAULT_TRANSCRIPT), {
+                        "sources": [POLICY_URI], "procedure_action": "BLOCK_CARD", "text": initial,
+                        "source": "Bedrock KB · Nova Lite",
+                    })
         self.kb_stub.assert_no_pending_responses()
         self.nova_stub.assert_no_pending_responses()
 
@@ -269,6 +322,26 @@ class KnowledgeTests(unittest.TestCase):
         self.stub_converse([self.tool_response("block_card", {})], {"messages": ANY, "toolConfig": ANY})
         recommend = BedrockGuidance(self.kb, self.nova, "ABCDE01234", policy_prefix=POLICY_PREFIX)
         self.assertNotIn("policy_next_step", recommend(DEFAULT_TRANSCRIPT))
+
+    def test_expanded_policy_prefers_the_decision_excerpt_to_higher_ranked_reference_text(self):
+        reference = "## Outcome records\nRecord the verification and action outcomes separately."
+        initial = "Verify the caller before blocking the lost debit card."
+        next_step = "Confirm the card with the caller and select Block Card."
+        self.stub_retrieve([
+            self.passage(POLICY_URI, reference),
+            self.passage(POLICY_URI, f"{initial}\n\n## After verification\n\n{next_step}\n\n{reference}"),
+        ], multi_policy=True)
+        prompt = json.dumps({
+            "transcript": DEFAULT_TRANSCRIPT,
+            "approved_policy_excerpts": [{"procedure": "BLOCK_CARD", "policy_excerpt": initial}],
+        })
+        self.stub_converse([self.tool_response("block_card", {})], {
+            "messages": [{"role": "user", "content": [{"text": prompt}]}],
+            "toolConfig": ANY,
+        })
+        guide = BedrockGuidance(self.kb, self.nova, "ABCDE01234", policy_prefix=POLICY_PREFIX)
+        self.assertEqual(guide(DEFAULT_TRANSCRIPT)["policy_next_step"], next_step)
+        self.assertNotIn("##", mock_next_step(PROCEDURES["BLOCK_CARD"])["text"])
 
     def test_configured_converse_model_runs_once_and_verified_step_cites_the_kb(self):
         procedure = PROCEDURES["CHANGE_EMAIL"]
@@ -391,12 +464,56 @@ class KnowledgeTests(unittest.TestCase):
         self.assertEqual(local_guidance(DEFAULT_TRANSCRIPT)["procedure_action"], "BLOCK_CARD")
         self.assertIsNone(local_guidance("What's the branch address?"))
 
+    def test_metadata_validation_requires_strict_display_fields_for_the_expected_active_action(self):
+        accepted = validate_policy_metadata({**CARD_METADATA, "_source_uri": POLICY_URI}, "BLOCK_CARD")
+        self.assertEqual(accepted.model_dump(), CARD_METADATA)
+        self.assertEqual(PROCEDURES["BLOCK_CARD"].public(accepted), {
+            "action": "BLOCK_CARD", "label": CARD_METADATA["button_label"],
+            "confirmation": CARD_METADATA["confirmation_text"], "preview": None,
+            "procedure_name": CARD_METADATA["procedure_name"],
+        })
+        for values, expected in (
+            ({**CARD_METADATA, "procedure_name": ""}, "BLOCK_CARD"),
+            ({**CARD_METADATA, "confirmation_text": "First line\nSecond line"}, "BLOCK_CARD"),
+            ({**CARD_METADATA, "button_label": " padded"}, "BLOCK_CARD"),
+            ({**CARD_METADATA, "button_label": 10}, "BLOCK_CARD"),
+            (CARD_METADATA, "CHANGE_EMAIL"),
+            ({**CARD_METADATA, "action_id": "CANCEL_CREDIT_CARD"}, "CANCEL_CREDIT_CARD"),
+        ):
+            with self.subTest(values=values, expected=expected):
+                self.assertIsNone(validate_policy_metadata(values, expected))
+
+    def test_local_sidecar_loader_preserves_advisory_if_metadata_is_missing_or_malformed(self):
+        procedure = PROCEDURES["BLOCK_CARD"]
+        with TemporaryDirectory() as directory, patch("support.procedures.POLICY_DIR", Path(directory)):
+            path = Path(directory) / f"{procedure.policy_filename}.metadata.json"
+            self.assertIsNone(load_policy_metadata(procedure))
+            baseline = local_guidance(DEFAULT_TRANSCRIPT)
+            self.assertNotIn("procedure_metadata", baseline)
+            path.write_text("invalid JSON", encoding="utf-8")
+            self.assertEqual(local_guidance(DEFAULT_TRANSCRIPT), baseline)
+            document = {"metadataAttributes": {
+                field: {"value": {"type": "STRING", "stringValue": value}}
+                for field, value in CARD_METADATA.items()
+            }}
+            path.write_text(json.dumps(document), encoding="utf-8")
+            self.assertEqual(load_policy_metadata(procedure).model_dump(), CARD_METADATA)
+            self.assertEqual(local_guidance(DEFAULT_TRANSCRIPT), {**baseline, "procedure_metadata": CARD_METADATA})
+            document["metadataAttributes"]["button_label"]["value"]["type"] = "NUMBER"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            self.assertEqual(local_guidance(DEFAULT_TRANSCRIPT), baseline)
+
     def test_training_scenarios_match_and_cite_distinct_policies(self):
         for example in demo_scenarios():
             with self.subTest(action=example["action"]):
                 procedure = PROCEDURES[example["action"]]
                 self.assertEqual(match_procedure(example["transcript"]), procedure)
-                self.assertIn(f"policies/{procedure.policy_filename}", local_guidance(example["transcript"])["sources"])
+                metadata = load_policy_metadata(procedure)
+                self.assertIsNotNone(metadata)
+                self.assertEqual(example["label"], metadata.button_label)
+                guidance = local_guidance(example["transcript"])
+                self.assertIn(f"policies/{procedure.policy_filename}", guidance["sources"])
+                self.assertEqual(guidance["procedure_metadata"], metadata.model_dump())
 
     def test_mock_next_step_uses_the_approved_policy_text_and_fixture(self):
         expected_steps = {

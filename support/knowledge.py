@@ -4,19 +4,19 @@ from dataclasses import dataclass
 from functools import cache
 import json
 import os
-from pathlib import Path
 import re
 from urllib.parse import quote, urlsplit
 
 import boto3
 from botocore.config import Config
+from botocore.exceptions import ClientError
 
 from .connect import s3_source
-from .procedures import PROCEDURES, match_procedure
+from .diagnostics import trace_enabled, trace_event, trace_stage
+from .procedures import POLICY_DIR, PROCEDURES, load_policy_metadata, match_procedure, validate_policy_metadata
 
 NOVA_LITE = "amazon.nova-lite-v1:0"
 DEFAULT_TRANSCRIPT = PROCEDURES["BLOCK_CARD"].transcript
-POLICY_DIR = Path(__file__).resolve().parents[1] / "policies"
 MAX_POLICY_TEXT = 6000
 _AFTER_VERIFICATION = re.compile(
     r"(?<!\S)#{1,6}[ \t]+after[ \t]+verification\b[ \t]*:?|"
@@ -37,7 +37,8 @@ class PolicyPassages:
 def _policy_text(filename):
     title, body = (POLICY_DIR / filename).read_text(encoding="utf-8").strip().split("\n\n", 1)
     initial, _, after_verification = body.partition("\n## After verification\n")
-    return title.removeprefix("# "), initial.strip(), after_verification.strip()
+    next_step = _MARKDOWN_HEADING.split(after_verification, maxsplit=1)[0].strip()
+    return title.removeprefix("# "), initial.strip(), next_step
 
 
 def local_guidance(transcript):
@@ -45,8 +46,12 @@ def local_guidance(transcript):
     if procedure is None:
         return None
     title, text, _ = _policy_text(procedure.policy_filename)
-    return {"text": text, "sources": [title, f"policies/{procedure.policy_filename}"],
-            "source": "Mocked policy", "suggested_actions": ["START_IVR"], "procedure_action": procedure.action}
+    result = {"text": text, "sources": [title, f"policies/{procedure.policy_filename}"],
+              "source": "Mocked policy", "suggested_actions": ["START_IVR"], "procedure_action": procedure.action}
+    metadata = load_policy_metadata(procedure)
+    if metadata is not None:
+        result["procedure_metadata"] = metadata.model_dump()
+    return result
 
 
 def mock_next_step(procedure):
@@ -58,9 +63,30 @@ def mock_next_step(procedure):
             "source": "Mocked Bedrock response", "policy_uri": f"policies/{procedure.policy_filename}"}
 
 
+def _trace_sdk_call(stage, call, arguments, **fields):
+    if not trace_enabled():
+        return call(**arguments)
+    with trace_stage(stage, **fields) as details:
+        try:
+            response = call(**arguments)
+        except ClientError as error:
+            _trace_aws_metadata(details, error.response)
+            raise
+        _trace_aws_metadata(details, response)
+        if isinstance(response, dict) and isinstance(response.get("retrievalResults"), list):
+            details["count"] = len(response["retrievalResults"])
+        return response
+
+
+def _trace_aws_metadata(details, response):
+    metadata = response.get("ResponseMetadata") if isinstance(response, dict) else None
+    if isinstance(metadata, dict):
+        details.update(aws_request_id=metadata.get("RequestId"), http_status=metadata.get("HTTPStatusCode"))
+
+
 class BedrockGuidance:
     def __init__(self, kb, runtime, knowledge_base_id, policy_uri=None, reranking="MANAGED", *,
-                 policy_prefix=None, model_id=NOVA_LITE, region="ap-southeast-2"):
+                 policy_prefix=None, model_id=NOVA_LITE, region="ap-southeast-2", inference_api="converse"):
         card_filename = PROCEDURES["BLOCK_CARD"].policy_filename
         if policy_prefix is not None:
             if not policy_prefix or s3_source(policy_prefix) != policy_prefix or not policy_prefix.endswith("/"):
@@ -75,6 +101,7 @@ class BedrockGuidance:
         if not isinstance(model_id, str) or not model_id.strip():
             raise ValueError("BEDROCK_MODEL_ID must name a Bedrock model")
         self.kb, self.runtime = kb, runtime
+        self.inference_api = inference_api
         self.model_id = model_id.strip()
         self.knowledge_base_id = knowledge_base_id
         self.region = region
@@ -117,6 +144,7 @@ class BedrockGuidance:
             policy_prefix=os.getenv("BEDROCK_POLICY_S3_PREFIX"),
             model_id=model_id,
             region=region,
+            inference_api=inference_api,
         )
 
     def __call__(self, transcript):
@@ -127,7 +155,8 @@ class BedrockGuidance:
             if procedure is None or procedure.action != "BLOCK_CARD":
                 return None
 
-        search = {"numberOfResults": 5, "rerankingModelType": self.reranking}
+        # Each expanded policy can contribute separate decision and reference excerpts.
+        search = {"numberOfResults": 12 if self.multi_policy else 5, "rerankingModelType": self.reranking}
         if self.multi_policy:
             source_locations = []
             for uri in self.policy_sources:
@@ -136,35 +165,53 @@ class BedrockGuidance:
                 regional_url = f"https://{parts.netloc}.s3.{self.region}.amazonaws.com{path}"
                 source_locations.extend((uri, regional_url))
             search["filter"] = {"in": {"key": "_source_uri", "value": source_locations}}
-        retrieved = self.kb.retrieve(
-            knowledgeBaseId=self.knowledge_base_id,
-            retrievalQuery={"text": transcript},
-            retrievalConfiguration={"managedSearchConfiguration": search},
-        )
+        retrieved = _trace_sdk_call("bedrock_retrieve", self.kb.retrieve, {
+            "knowledgeBaseId": self.knowledge_base_id,
+            "retrievalQuery": {"text": transcript},
+            "retrievalConfiguration": {"managedSearchConfiguration": search},
+        }, reranking=self.reranking)
         if retrieved.get("guardrailAction") == "INTERVENED":
+            trace_event("bedrock_policy_candidates", "rejected", count=0)
             return None
         chunks = {}
+        metadata_hits = {}
         for result in retrieved.get("retrievalResults", ()):
             location = result.get("location", {})
             uri = s3_source(location.get("s3Location", {}).get("uri", ""))
+            if location.get("type") != "S3" or uri not in self.policy_sources:
+                continue
+            metadata_hits.setdefault(uri, []).append(result.get("metadata"))
             content = result.get("content", {})
             text = content.get("text", "")
-            if (location.get("type") == "S3" and uri in self.policy_sources
-                    and content.get("type") in (None, "TEXT") and isinstance(text, str)
+            if (content.get("type") in (None, "TEXT") and isinstance(text, str)
                     and 0 < len(text.strip()) <= MAX_POLICY_TEXT):
                 chunks.setdefault(uri, []).append(text.strip())
         passages = {uri: parsed for uri, parts in chunks.items()
                     if (parsed := _policy_passages(parts, require_verification_cue=self.multi_policy)).initial}
+        trace_event("bedrock_policy_candidates", "ok" if passages else "no_match", count=len(passages))
         if not passages:
             return None
 
         if self.multi_policy:
-            return self._choose_policy(transcript, passages)
-        uri, passage = next(iter(passages.items()))
-        return self._legacy_card_guidance(transcript, uri, passage)
+            selected = self._choose_policy(transcript, passages)
+            if selected is None:
+                return None
+            advice, uri = selected
+        else:
+            uri, passage = next(iter(passages.items()))
+            advice = self._legacy_card_guidance(transcript, passage)
+            if not advice:
+                trace_event("bedrock_policy_selection", "no_match", count=1)
+                return None
+        return self._guidance(advice, uri, passages[uri].next_step, metadata_hits[uri])
 
-    def _legacy_card_guidance(self, transcript, uri, passage):
-        response = self.runtime.converse(
+    def _converse(self, **arguments):
+        if self.inference_api == "mantle":
+            return self.runtime.converse(**arguments)
+        return _trace_sdk_call("bedrock_converse", self.runtime.converse, arguments)
+
+    def _legacy_card_guidance(self, transcript, passage):
+        response = self._converse(
             modelId=self.model_id,
             system=[{"text": (
                 "Give a brief advisory recommendation to a bank representative using the supplied fictional policy. "
@@ -179,8 +226,7 @@ class BedrockGuidance:
         )
         if response.get("stopReason") in {"guardrail_intervened", "content_filtered"}:
             return None
-        advice = _advice(response)
-        return self._guidance(advice, uri, passage.next_step) if advice else None
+        return _advice(response)
 
     def _choose_policy(self, transcript, passages):
         candidates = {self.policy_sources[uri]: uri for uri in passages}
@@ -198,13 +244,12 @@ class BedrockGuidance:
             ))
         demo_actions = [action for action in candidates if action != "BLOCK_CARD"]
         if demo_actions:
-            labels = ", ".join(PROCEDURES[action].label for action in demo_actions)
             tools.append(_tool_spec(
                 "apply_demo_action",
-                f"Recommend one fictional procedure from these retrieved policies: {labels}.",
+                "Recommend one fictional procedure using an offered action ID and its matching policy excerpt.",
                 action={"type": "string", "enum": demo_actions},
             ))
-        response = self.runtime.converse(
+        response = self._converse(
             modelId=self.model_id,
             system=[{"text": (
                 "Propose one tool for the approved fictional banking policy expressly supported by the transcript. "
@@ -219,11 +264,13 @@ class BedrockGuidance:
         )
         action = _proposed_action(response)
         if action not in candidates:
+            status = "no_match" if response.get("stopReason") == "end_turn" else "rejected"
+            trace_event("bedrock_policy_selection", status, count=len(candidates))
             return None
 
         uri = candidates[action]
         passage = passages[uri]
-        return self._guidance(_advice(response) or passage.initial, uri, passage.next_step)
+        return _advice(response) or passage.initial, uri
 
     def next_step(self, procedure, *, policy_next_step=None):
         """Render the stored instruction from the same retrieved policy."""
@@ -236,29 +283,41 @@ class BedrockGuidance:
         step = policy_next_step.strip().replace("{preview}", procedure.preview or "")
         return {"action": procedure.action, "text": step, "source": "Bedrock KB", "policy_uri": uri}
 
-    def _guidance(self, advice, uri, policy_next_step):
+    def _guidance(self, advice, uri, policy_next_step, metadata_hits):
+        action = self.policy_sources[uri]
+        policy = PROCEDURES[action].policy_filename
+        trace_event("bedrock_policy_selection", "selected", action=action, policy=policy)
         result = {"text": advice, "sources": [uri], "source": self.source,
-                  "procedure_action": self.policy_sources[uri]}
+                  "procedure_action": action}
         if policy_next_step:
             result["policy_next_step"] = policy_next_step
+        metadata = [validate_policy_metadata(attributes, action) for attributes in metadata_hits]
+        primary = metadata[0]
+        if primary is not None and all(copy == primary for copy in metadata):
+            result["procedure_metadata"] = primary.model_dump()
+        else:
+            trace_event("bedrock_policy_metadata", "rejected", action=action, policy=policy)
         return result
 
 
 def _policy_passages(chunks, *, require_verification_cue):
     initial = ""
+    anchored_initial = ""
     next_steps = {}
     for text in chunks:
         heading = _AFTER_VERIFICATION.search(text)
         before = text[:heading.start()].strip() if heading else text
-        if not initial and (not require_verification_cue or _VERIFICATION_CUE.search(before)):
-            initial = before
+        if before and (not require_verification_cue or _VERIFICATION_CUE.search(before)):
+            initial = initial or before
+            if heading:
+                anchored_initial = anchored_initial or before
         if heading:
             after = _MARKDOWN_HEADING.split(text[heading.end():], maxsplit=1)[0].strip()
             if after and after.endswith((".", "!", "?")):
                 next_steps.setdefault(" ".join(after.split()), after)
     # Results are ranked excerpts. A fragment without the heading gives no reliable section order.
     next_step = next(iter(next_steps.values())) if len(next_steps) == 1 else None
-    return PolicyPassages(initial, next_step)
+    return PolicyPassages((anchored_initial or initial) if require_verification_cue else initial, next_step)
 
 
 def _tool_spec(name, description, **properties):

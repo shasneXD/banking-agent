@@ -1,0 +1,8 @@
+{
+  "metadataAttributes": {
+    "procedure_name": {"value": {"type": "STRING", "stringValue": "Account Block Procedure"}},
+    "button_label": {"value": {"type": "STRING", "stringValue": "Block Account"}},
+    "confirmation_text": {"value": {"type": "STRING", "stringValue": "Customer confirmed this account should be blocked"}},
+    "action_id": {"value": {"type": "STRING", "stringValue": "BLOCK_ACCOUNT"}}
+  }
+}

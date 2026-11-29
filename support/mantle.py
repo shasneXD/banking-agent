@@ -9,6 +9,8 @@ from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.exceptions import NoCredentialsError
 
+from .diagnostics import trace_enabled, trace_stage
+
 
 RESPONSES_PATH = "/v1/responses"
 MAX_RESPONSE_BYTES = 1024 * 1024
@@ -55,9 +57,10 @@ class MantleConverse:
                 })
             payload.update(tools=tools, tool_choice="auto")
 
-        return _as_converse(self._post(payload), allowed_tools)
+        with trace_stage("bedrock_mantle") as details:
+            return _as_converse(self._post(payload, details), allowed_tools)
 
-    def _post(self, payload):
+    def _post(self, payload, details):
         credentials = self.session.get_credentials()
         if credentials is None:
             raise NoCredentialsError()
@@ -70,6 +73,9 @@ class MantleConverse:
         with closing(HTTPSConnection(self.host, timeout=12)) as connection:
             connection.request("POST", RESPONSES_PATH, body=body, headers=dict(request.headers))
             response = connection.getresponse()
+            if trace_enabled():
+                details["http_status"] = response.status
+                details["aws_request_id"] = response.getheader("x-amzn-requestid") or response.getheader("x-request-id")
             if response.status != 200:
                 raise MantleError(f"Bedrock Mantle request failed (HTTP {response.status})")
             data = response.read(MAX_RESPONSE_BYTES + 1)
