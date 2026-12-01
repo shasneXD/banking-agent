@@ -9,8 +9,8 @@ The verified hybrid demo runs the React workspace and FastAPI on your machine an
 | Boundary | Hybrid demo | Local-only demo |
 | --- | --- | --- |
 | Rep workspace and API | React in the browser, FastAPI on `127.0.0.1:8005`, and a local SQLite request ledger. | Same app and ledger. Default API port `8000`. |
-| Approved policies and retrieval | **Sapiens.Bedrock.Probe.** Private S3 holds four fictional Markdown policies and their `.metadata.json` sidecars under `training/`. Managed Bedrock Knowledge Base `LPCYGQ2TER` uses `Retrieve` with managed reranking and returns approved excerpts, S3 citations, and metadata. | Reads the checked-in `policies/` documents and sidecars. Policy matching is simulated. |
-| Advisory model | **Sapiens.Bedrock.Probe.** GPT-OSS 20B (`openai.gpt-oss-20b`) via the Bedrock Mantle Responses API proposes a policy action. | Uses the local policy matcher and fictional guidance. |
+| Approved policies and retrieval | **Sapiens.Bedrock.Probe.** Private S3 holds four fictional Markdown policies and their `.metadata.json` sidecars under `training/`. Managed Bedrock Knowledge Base `LPCYGQ2TER` uses `Retrieve` with managed reranking. FastAPI checks the cited URI and metadata against its reviewed policy files. | FastAPI reads the checked-in `policies/` documents and sidecars. |
+| Advisory model | **Sapiens.Bedrock.Probe.** GPT-OSS 20B (`openai.gpt-oss-20b`) via the Bedrock Mantle Responses API can suggest one known action. The screen uses a fixed label for the suggestion. | Uses server-owned fictional policy guidance without inference. |
 | Workflow transport and execution | **Sapiens Nova Lite Lab.** IAM-authenticated AgentCore Gateway enforces per-tool Cedar authorization and exposes the `bank-workflows-lambda` MCP target. The Python Lambda function `sapiens-banking-mock-workflows` handles the tools. On-demand DynamoDB table `sapiens-banking-mcp-receipts` stores synthetic workflow records. Lambda logs go to CloudWatch. | Python MCP server on `127.0.0.1:8100` and local SQLite for mock receipts. |
 | Caller, verification, Salesforce, and banking effects | Simulated caller transcript, mock IVR, mock Salesforce responses, and fictional card, account, phone, and email changes. | Same simulations. |
 
@@ -18,9 +18,9 @@ AgentCore Runtime hosting for the Python MCP server is **staged**. The Lab's app
 
 ## How a request flows
 
-1. **Recommend.** React sends the synthetic contact ID and transcript to FastAPI. In hybrid mode, FastAPI retrieves approved S3 policy excerpts and metadata from Bedrock, then sends the eligible excerpts and advisory tool schemas to GPT-OSS 20B. FastAPI validates the selected policy's source and metadata. The approved metadata supplies the procedure name, button label, confirmation text, and stable action ID. Invalid metadata leaves the action unavailable.
-2. **Verify.** Selecting **Authenticate** makes FastAPI check the representative's access and invoke `start_verification` through MCP. The mock IVR must return a positive result for the same contact, representative, and card reference. FastAPI shows the exact next step from the selected policy and enables its action when eligible.
-3. **Act.** React sends the stable action ID after explicit confirmation. FastAPI rechecks permissions, contact scope, verification, and confirmation, then reserves the operation in SQLite and dispatches the allowlisted MCP tool. React shows **Pending**, **Confirmed**, or **Failed** from the workflow result. Only a confirmed result exposes a receipt.
+1. **Recommend.** React sends the synthetic contact ID and transcript to FastAPI. FastAPI masks recognizable sensitive values before storage or inference and independently matches clear requests to a supported demo procedure. Hybrid mode also requires Bedrock `Retrieve` to return the matching approved S3 URI and metadata that agrees with the reviewed sidecar. The strict model parser can return a read-only action suggestion. FastAPI supplies all displayed policy copy from its reviewed files.
+2. **Verify.** Selecting **Authenticate** makes FastAPI check the representative's access and invoke `start_verification` through MCP. The mock IVR must return a positive result for the same contact, representative, and card reference. FastAPI then returns the approved next step and a signed confirmation ID tied to the verification, action, target, and policy copy.
+3. **Act.** React sends the stable action ID and signed confirmation ID after explicit confirmation. FastAPI rechecks permissions, contact scope, verification, and confirmation, then commits the reservation and outbox entry in one SQLite transaction. Before dispatch, the worker rechecks the approval, sends the allowlisted MCP tool the reserved operation ID, and reconciles the result. React shows **Pending**, **Confirmed**, **Failed**, or **Review required**. Only a confirmed result exposes a receipt.
 
 Bedrock provides advice. FastAPI owns authorization, action eligibility, and dispatch. The hybrid preview calls Bedrock `Retrieve` and Mantle `/v1/responses`. It makes zero classic Bedrock `InvokeAgent` calls. [Live verification for all four workflows](docs/DEPLOYMENT.md#policy-metadata-for-procedure-controls)
 
@@ -60,9 +60,9 @@ Type or paste a fictional request in **Simulated caller transcript**, then selec
 
 | Step | What you see |
 | --- | --- |
-| Select **Start simulated contact** | A cited policy and its matching action. The action starts disabled. An unmatched or ambiguous transcript offers no mutation action. |
-| Select **Authenticate** | **Pending**, then **Authenticated** after the matching mock IVR result. **Next step after verification** shows the matching policy instruction. The local demo labels it **Mocked Bedrock response**. The hybrid demo labels it **Bedrock KB**. Failed or expired verification keeps the action unavailable. |
-| Check the confirmation box and select the action | The action is **Pending** until the workflow reports **Confirmed** or **Failed**. A confirmed action includes its receipt ID. A transport timeout leaves the outcome pending until it can be reconciled. |
+| Select **Start simulated contact** | A cited policy and its matching action when eligible. The action starts disabled. An unmatched or ambiguous transcript offers no mutation action. Hybrid mode may also show a separate Bedrock suggestion. |
+| Select **Authenticate** | **Pending**, then **Authenticated** after the matching mock IVR result. **Next step after verification** shows the instruction labeled **Approved policy**. Failed or expired verification keeps the action unavailable. |
+| Check the confirmation box and select the action | The action is **Pending** until the workflow confirms or fails it. An unresolved delivery can move to **Review required** with an operation reference. The worker checks the original operation. The rep cannot start a replacement action on that contact. |
 | Select **New training call** | A fresh contact for another scenario. |
 | Send a mutation request before verification through the API | HTTP 409. The request never reaches the workflow. |
 
@@ -85,6 +85,8 @@ Use short-lived AWS credentials for the two Sydney projects and the dedicated Ga
 
 Keep both projects on the Free plan and respect the USD 130 lab ceiling. Get approval before changing billable resources, syncing the live Knowledge Base, or running paid tests.
 
+See the [outbox recovery and transcript handling notes](docs/DEPLOYMENT.md#outbox-recovery-and-transcript-handling) for launch, recovery, and production data controls.
+
 ## Follow a request
 
 Set `SUPPORT_DEBUG_TRACE=1` when starting the demo. To try tracing with the local policy and MCP mocks, launch on free ports from the repository root.
@@ -105,7 +107,7 @@ Open [the local trace demo](http://127.0.0.1:8001/), start a simulated contact, 
 
 Traced API responses include a request ID. Find the same value in the terminal's `request_trace` log line or in the browser's **Network** tab under the response header `X-Request-ID`. `X-Demo-Trace` contains the stage details. The terminal records the synthetic contact UUID so you can follow multiple requests from the same call. AWS request IDs appear when the corresponding service returns one. The Gateway stage ends at the tool response and reports errors or latency visible to the API.
 
-If there is guidance without a workflow button, check for `guidance_only` or a rejected metadata stage. If a submission is denied, check `action_gate` for the reason. A `workflow_dispatch` entry means the backend attempted the MCP call. Use `workflow_result` to distinguish a pending outcome from a confirmed result.
+If there is an advisory suggestion without a workflow button, check `policy_recommendation` for the server's decision and `bedrock_policy_metadata` for rejected metadata. If a submission is denied, check `action_gate` for the reason. A `workflow_dispatch` entry means the backend attempted the MCP call. Use `workflow_result` to distinguish a pending outcome from a confirmed result.
 
 Tracing is available in demo mode when enabled and adds no service calls. Trace rows and logs omit transcripts, policy excerpts, tokens, card references, and customer fields. Restart without `SUPPORT_DEBUG_TRACE=1` to turn it off.
 

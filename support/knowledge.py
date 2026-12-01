@@ -1,7 +1,6 @@
 """Retrieve and summarize the approved training policy for a simulated call."""
 
 from dataclasses import dataclass
-from functools import cache
 import json
 import os
 import re
@@ -13,6 +12,7 @@ from botocore.exceptions import ClientError
 
 from .connect import s3_source
 from .diagnostics import trace_enabled, trace_event, trace_stage
+from .privacy import REDACTED, sanitize_transcript
 from .procedures import POLICY_DIR, PROCEDURES, load_policy_metadata, match_procedure, validate_policy_metadata
 
 NOVA_LITE = "amazon.nova-lite-v1:0"
@@ -33,7 +33,13 @@ class PolicyPassages:
     next_step: str | None
 
 
-@cache
+@dataclass(frozen=True)
+class RetrievedPolicy:
+    uri: str
+    passages: PolicyPassages
+    metadata: dict | None
+
+
 def _policy_text(filename):
     title, body = (POLICY_DIR / filename).read_text(encoding="utf-8").strip().split("\n\n", 1)
     initial, _, after_verification = body.partition("\n## After verification\n")
@@ -148,13 +154,72 @@ class BedrockGuidance:
         )
 
     def __call__(self, transcript):
-        if not transcript or not transcript.strip():
+        """Compatibility interface for callers that need the original recommendation shape."""
+        transcript = self._prepare_transcript(transcript)
+        if not transcript:
             return None
         if not self.multi_policy:
             procedure = match_procedure(transcript)
             if procedure is None or procedure.action != "BLOCK_CARD":
                 return None
 
+        policies = self._retrieve_policies(transcript)
+        if not policies:
+            return None
+        if self.multi_policy:
+            response = self._request_suggestion(transcript, policies)
+            action, _ = self._read_suggestion(response, policies)
+            if action is None:
+                return None
+            policy = policies[action]
+            advice = _advice(response) or policy.passages.initial
+        else:
+            action, policy = next(iter(policies.items()))
+            advice = self._legacy_card_guidance(transcript, policy.passages)
+            if not advice:
+                trace_event("bedrock_policy_selection", "no_match", count=1)
+                return None
+            trace_event("bedrock_policy_selection", "selected", action=action, policy=PROCEDURES[action].policy_filename)
+
+        result = {"text": advice, "sources": [policy.uri], "source": self.source, "procedure_action": action}
+        if policy.passages.next_step:
+            result["policy_next_step"] = policy.passages.next_step
+        if policy.metadata is not None:
+            result["procedure_metadata"] = policy.metadata
+        return result
+
+    def evaluate(self, transcript):
+        """Return retrieved policy evidence and an optional advisory action ID."""
+        transcript = self._prepare_transcript(transcript)
+        policies = self._retrieve_policies(transcript) if transcript else {}
+        evidence = {
+            action: {
+                "uri": policy.uri,
+                "procedure_metadata": policy.metadata,
+                "policy_next_step": policy.passages.next_step,
+            }
+            for action, policy in policies.items()
+        }
+        suggested_action = None
+        advice_available = False
+        if policies:
+            try:
+                response = self._request_suggestion(transcript, policies)
+                suggested_action, advice_available = self._read_suggestion(response, policies)
+            except Exception as error:
+                trace_event("bedrock_policy_selection", "unavailable", count=len(policies),
+                            error=type(error).__name__)
+        return {"source": self.source, "suggested_action": suggested_action, "evidence": evidence,
+                "advice_available": advice_available}
+
+    @staticmethod
+    def _prepare_transcript(transcript):
+        if not transcript:
+            return None
+        sanitized = sanitize_transcript(transcript)
+        return sanitized if sanitized and sanitized != REDACTED else None
+
+    def _retrieve_policies(self, transcript):
         # Each expanded policy can contribute separate decision and reference excerpts.
         search = {"numberOfResults": 12 if self.multi_policy else 5, "rerankingModelType": self.reranking}
         if self.multi_policy:
@@ -172,7 +237,7 @@ class BedrockGuidance:
         }, reranking=self.reranking)
         if retrieved.get("guardrailAction") == "INTERVENED":
             trace_event("bedrock_policy_candidates", "rejected", count=0)
-            return None
+            return {}
         chunks = {}
         metadata_hits = {}
         for result in retrieved.get("retrievalResults", ()):
@@ -186,24 +251,15 @@ class BedrockGuidance:
             if (content.get("type") in (None, "TEXT") and isinstance(text, str)
                     and 0 < len(text.strip()) <= MAX_POLICY_TEXT):
                 chunks.setdefault(uri, []).append(text.strip())
-        passages = {uri: parsed for uri, parts in chunks.items()
-                    if (parsed := _policy_passages(parts, require_verification_cue=self.multi_policy)).initial}
-        trace_event("bedrock_policy_candidates", "ok" if passages else "no_match", count=len(passages))
-        if not passages:
-            return None
-
-        if self.multi_policy:
-            selected = self._choose_policy(transcript, passages)
-            if selected is None:
-                return None
-            advice, uri = selected
-        else:
-            uri, passage = next(iter(passages.items()))
-            advice = self._legacy_card_guidance(transcript, passage)
-            if not advice:
-                trace_event("bedrock_policy_selection", "no_match", count=1)
-                return None
-        return self._guidance(advice, uri, passages[uri].next_step, metadata_hits[uri])
+        policies = {}
+        for uri, parts in chunks.items():
+            passages = _policy_passages(parts, require_verification_cue=self.multi_policy)
+            if passages.initial:
+                action = self.policy_sources[uri]
+                metadata = _retrieved_metadata(action, metadata_hits[uri])
+                policies[action] = RetrievedPolicy(uri, passages, metadata)
+        trace_event("bedrock_policy_candidates", "ok" if policies else "no_match", count=len(policies))
+        return policies
 
     def _converse(self, **arguments):
         if self.inference_api == "mantle":
@@ -228,28 +284,27 @@ class BedrockGuidance:
             return None
         return _advice(response)
 
-    def _choose_policy(self, transcript, passages):
-        candidates = {self.policy_sources[uri]: uri for uri in passages}
+    def _request_suggestion(self, transcript, policies):
         prompt = json.dumps({
             "transcript": transcript,
             "approved_policy_excerpts": [
-                {"procedure": action, "policy_excerpt": passages[uri].initial} for action, uri in candidates.items()
+                {"procedure": action, "policy_excerpt": policy.passages.initial} for action, policy in policies.items()
             ],
         }, ensure_ascii=False)
         tools = []
-        if "BLOCK_CARD" in candidates:
+        if "BLOCK_CARD" in policies:
             tools.append(_tool_spec(
                 "block_card", "Recommend the fictional card-block procedure when the caller reports a lost or stolen card "
                 "or asks to block or cancel the card itself.",
             ))
-        demo_actions = [action for action in candidates if action != "BLOCK_CARD"]
+        demo_actions = [action for action in policies if action != "BLOCK_CARD"]
         if demo_actions:
             tools.append(_tool_spec(
                 "apply_demo_action",
                 "Recommend one fictional procedure using an offered action ID and its matching policy excerpt.",
                 action={"type": "string", "enum": demo_actions},
             ))
-        response = self._converse(
+        return self._converse(
             modelId=self.model_id,
             system=[{"text": (
                 "Propose one tool for the approved fictional banking policy expressly supported by the transcript. "
@@ -262,15 +317,21 @@ class BedrockGuidance:
             toolConfig={"tools": tools, "toolChoice": {"auto": {}}},
             inferenceConfig={"maxTokens": 192, "temperature": 0.0},
         )
-        action = _proposed_action(response)
-        if action not in candidates:
-            status = "no_match" if response.get("stopReason") == "end_turn" else "rejected"
-            trace_event("bedrock_policy_selection", status, count=len(candidates))
-            return None
 
-        uri = candidates[action]
-        passage = passages[uri]
-        return _advice(response) or passage.initial, uri
+    @staticmethod
+    def _read_suggestion(response, policies):
+        content = _content(response)
+        if not isinstance(content, list) or any(
+            not isinstance(part, dict) or ("text" in part and not isinstance(part["text"], str)) for part in content
+        ):
+            raise ValueError("Invalid advisory response content")
+        action = _proposed_action(response)
+        if action in policies:
+            trace_event("bedrock_policy_selection", "selected", action=action, policy=PROCEDURES[action].policy_filename)
+            return action, True
+        abstention = response.get("stopReason") == "end_turn" and not any("toolUse" in part for part in content)
+        trace_event("bedrock_policy_selection", "no_match" if abstention else "rejected", count=len(policies))
+        return None, abstention
 
     def next_step(self, procedure, *, policy_next_step=None):
         """Render the stored instruction from the same retrieved policy."""
@@ -283,21 +344,14 @@ class BedrockGuidance:
         step = policy_next_step.strip().replace("{preview}", procedure.preview or "")
         return {"action": procedure.action, "text": step, "source": "Bedrock KB", "policy_uri": uri}
 
-    def _guidance(self, advice, uri, policy_next_step, metadata_hits):
-        action = self.policy_sources[uri]
-        policy = PROCEDURES[action].policy_filename
-        trace_event("bedrock_policy_selection", "selected", action=action, policy=policy)
-        result = {"text": advice, "sources": [uri], "source": self.source,
-                  "procedure_action": action}
-        if policy_next_step:
-            result["policy_next_step"] = policy_next_step
-        metadata = [validate_policy_metadata(attributes, action) for attributes in metadata_hits]
-        primary = metadata[0]
-        if primary is not None and all(copy == primary for copy in metadata):
-            result["procedure_metadata"] = primary.model_dump()
-        else:
-            trace_event("bedrock_policy_metadata", "rejected", action=action, policy=policy)
-        return result
+
+def _retrieved_metadata(action, metadata_hits):
+    metadata = [validate_policy_metadata(attributes, action) for attributes in metadata_hits]
+    primary = metadata[0]
+    if primary is not None and all(copy == primary for copy in metadata):
+        return primary.model_dump()
+    trace_event("bedrock_policy_metadata", "rejected", action=action, policy=PROCEDURES[action].policy_filename)
+    return None
 
 
 def _policy_passages(chunks, *, require_verification_cue):

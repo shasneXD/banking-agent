@@ -85,7 +85,11 @@ class WorkflowTests(unittest.TestCase):
     def act(self, name, confirm=False, state=None, **changes):
         state = state or self.state()
         payload = {"action": name, "confirmed": confirm,
-                   **{key: state[key] for key in ("contact_id", "card_ref", "verification_id")}, **changes}
+                   **{key: state[key] for key in ("contact_id", "card_ref", "verification_id")}}
+        confirmation_id = (state.get("procedure") or {}).get("confirmation_id")
+        if confirm and name != "START_IVR" and confirmation_id:
+            payload["confirmation_id"] = confirmation_id
+        payload.update(changes)
         return self.client.post("/api/contact/actions", json=payload)
 
     def verify(self):
@@ -99,7 +103,7 @@ class WorkflowTests(unittest.TestCase):
         step = state["next_step"]
         self.assertIsNotNone(step)
         self.assertEqual(step["action"], action)
-        self.assertEqual(step["source"], "Mocked Bedrock response")
+        self.assertEqual(step["source"], "Approved policy")
         self.assertEqual(step["policy_uri"], f"policies/{PROCEDURES[action].policy_filename}")
 
     def test_demo_trace_correlates_requests_without_including_payloads(self):
@@ -157,117 +161,179 @@ class WorkflowTests(unittest.TestCase):
         for secret in (token, transcript, "training-card-0142"):
             self.assertNotIn(secret, log_text)
 
+    def make_live_app(self, advisor, *, path=None):
+        with patch.dict("os.environ", {"SUPPORT_KNOWLEDGE_MODE": "bedrock"}):
+            self.client = TestClient(create_app(
+                mode="demo", db=path or self.path/f"{uuid4()}.db", key=self.key, tools=self.tools, recommend=advisor,
+            ))
+
+    def stub_live_evaluation(self, *procedures, suggestion=None):
+        evidence = {
+            procedure.action: {
+                "uri": f"s3://fictional-approved/training/{procedure.policy_filename}",
+                "procedure_metadata": load_policy_metadata(procedure).model_dump(),
+                "policy_next_step": None,
+            }
+            for procedure in procedures
+        }
+        advisor = Mock()
+        advisor.policy_sources = {entry["uri"]: action for action, entry in evidence.items()}
+        advisor.evaluate.return_value = {"source": "Bedrock KB · openai.gpt-oss-20b", "suggested_action": suggestion,
+                                         "advice_available": True, "evidence": evidence}
+        return advisor, evidence
+
     def test_freeform_contact_uses_one_stored_advisory_decision(self):
-        transcript = "Please reach me at a different electronic mail inbox from now on."
-        recommendation = {"procedure_action": "CHANGE_EMAIL", "source": "Mocked policy",
-                          "text": "Verify the caller first.", "sources": ["policies/change-email-address.md"]}
-        advisor = Mock(return_value=recommendation)
+        from threading import Event
+
+        procedure = PROCEDURES["CHANGE_EMAIL"]
+        transcript = procedure.transcript + " I got a new inbox yesterday."
+        advisor, evidence = self.stub_live_evaluation(procedure, suggestion=procedure.action)
+        advisory_started, retry_complete = Event(), Event()
+
+        def paused_evaluation(_):
+            advisory_started.set()
+            if not retry_complete.wait(timeout=5):
+                raise AssertionError("Duplicate requests did not finish during inference")
+            return advisor.evaluate.return_value
+
+        advisor.evaluate.side_effect = paused_evaluation
         path = self.path/"resolved.db"
-        self.client = TestClient(create_app(mode="demo", db=path, key=self.key, tools=self.tools, recommend=advisor))
+        self.make_live_app(advisor, path=path)
         payload = {"contact_id": str(uuid4()), "transcript": transcript}
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
-            responses = list(executor.map(lambda _: self.client.post("/api/demo/contact", json=payload), range(3)))
+            first = executor.submit(self.client.post, "/api/demo/contact", json=payload)
+            try:
+                self.assertTrue(advisory_started.wait(timeout=5))
+                duplicates = list(executor.map(lambda _: self.client.post("/api/demo/contact", json=payload), range(2)))
+            finally:
+                retry_complete.set()
+            responses = [first.result(), *duplicates]
         self.assertEqual(sorted(response.status_code for response in responses), [200, 409, 409])
         contact = next(response.json() for response in responses if response.status_code == 200)
         self.client.headers["Authorization"] = "Bearer " + contact["token"]
-        self.assertEqual(self.client.get("/api/contact/guidance").json()["guidance"], recommendation)
-        self.assertEqual(self.state()["procedure"]["action"], "CHANGE_EMAIL")
-        self.assertEqual(self.act("CHANGE_EMAIL", True).status_code, 409)
+        guidance = self.client.get("/api/contact/guidance").json()["guidance"]
+        self.assertEqual(guidance["sources"], [evidence[procedure.action]["uri"]])
+        self.assertEqual(guidance["model_suggestion"]["action"], procedure.action)
+        self.assertEqual(self.state()["procedure"]["action"], procedure.action)
+        self.assertEqual(self.act(procedure.action, True).status_code, 409)
         self.verify()
-        self.assertEqual(self.state()["allowed_actions"], ["CHANGE_EMAIL"])
+        self.assertEqual(self.state()["allowed_actions"], [procedure.action])
         self.assertEqual(self.act("BLOCK_CARD", True).status_code, 409)
-        advisor.assert_called_once_with(transcript)
+        advisor.evaluate.assert_called_once_with(transcript)
+        advisor.assert_not_called()
 
-        another_advisor = Mock(side_effect=RuntimeError("inference should not rerun"))
-        self.client = TestClient(create_app(mode="demo", db=path, key=self.key, tools=self.tools, recommend=another_advisor))
+        another_advisor, _ = self.stub_live_evaluation(procedure)
+        another_advisor.evaluate.side_effect = AssertionError("Inference should not rerun")
+        self.make_live_app(another_advisor, path=path)
         self.client.headers["Authorization"] = "Bearer " + contact["token"]
-        self.assertEqual(self.client.get("/api/contact/guidance").json()["guidance"], recommendation)
-        self.assertEqual(self.state()["allowed_actions"], ["CHANGE_EMAIL"])
-        another_advisor.assert_not_called()
+        self.assertEqual(self.client.get("/api/contact/guidance").json()["guidance"], guidance)
+        self.assertEqual(self.state()["allowed_actions"], [procedure.action])
+        another_advisor.evaluate.assert_not_called()
 
-    def test_unknown_action_wrong_citation_and_provider_errors_fail_closed(self):
-        cases = (
-            ("TRANSFER_FUNDS", "policies/lost-debit-card.md"),
-            ("CHANGE_EMAIL", "policies/lost-debit-card.md"),
-            ("BLOCK_CARD", "policies/backup-lost-debit-card.md"),
-            ("CANCEL_CREDIT_CARD", f"policies/{PROCEDURES['CANCEL_CREDIT_CARD'].policy_filename}"),
-        )
-        advisor = Mock()
-        self.client = TestClient(create_app(mode="demo", db=self.path/"rejected.db", key=self.key,
-                                            tools=self.tools, recommend=advisor))
-        for action, citation in cases:
-            with self.subTest(action=action, citation=citation):
-                advisor.return_value = {"procedure_action": action, "source": "Mocked policy",
-                                        "text": "Restart verification.", "sources": [citation]}
-                self.start_simulated(PROCEDURES["BLOCK_CARD"].transcript)
-                self.assertEqual(self.client.get("/api/contact/guidance").status_code, 503)
+    def test_local_workflow_uses_canonical_policy_without_an_advisory_call(self):
+        advisor = Mock(side_effect=AssertionError("The local workflow should not call an advisor"))
+        with patch.dict("os.environ", {"SUPPORT_KNOWLEDGE_MODE": "local"}):
+            self.client = TestClient(create_app(mode="demo", db=self.path/"local-policy.db", key=self.key,
+                                                tools=self.tools, recommend=advisor))
+        procedure = PROCEDURES["BLOCK_CARD"]
+        self.start_simulated(procedure.transcript)
+        guidance = self.client.get("/api/contact/guidance").json()["guidance"]
+        self.assertEqual(guidance["text"], local_guidance(procedure.transcript)["text"])
+        self.assertNotIn("model_suggestion", guidance)
+        self.assertEqual(self.state()["allowed_actions"], ["START_IVR"])
+        advisor.assert_not_called()
+        advisor.evaluate.assert_not_called()
+
+    def test_live_missing_evidence_wrong_citation_and_retrieval_errors_fail_closed(self):
+        procedure = PROCEDURES["BLOCK_CARD"]
+        advisor, evidence = self.stub_live_evaluation(procedure, suggestion=procedure.action)
+        self.make_live_app(advisor)
+        entry = evidence[procedure.action]
+        for invalid in (
+            {},
+            {"CHANGE_EMAIL": entry},
+            {procedure.action: {**entry, "uri": "s3://unapproved/training/lost-debit-card.md"}},
+            {procedure.action: {**entry, "uri": "s3://fictional-approved/other/lost-debit-card.md"}},
+        ):
+            with self.subTest(evidence=invalid):
+                advisor.evaluate.return_value = {**advisor.evaluate.return_value, "evidence": invalid}
+                self.start_simulated(procedure.transcript)
+                self.assertIsNone(self.client.get("/api/contact/guidance").json()["guidance"])
                 state = self.state()
                 self.assertIsNone(state["procedure"])
                 self.assertEqual(state["allowed_actions"], [])
                 self.assertEqual(self.act("START_IVR", state=state).status_code, 409)
-        advisor.side_effect = TimeoutError()
-        self.start_simulated(PROCEDURES["BLOCK_CARD"].transcript)
+        advisor.evaluate.side_effect = TimeoutError()
+        self.start_simulated(procedure.transcript)
         self.assertEqual(self.client.get("/api/contact/guidance").status_code, 503)
         self.assertEqual(self.state()["allowed_actions"], [])
-        self.assertEqual(advisor.call_count, len(cases) + 1)
 
-    def test_live_next_step_is_cached_and_uses_only_the_approved_source(self):
+    def test_live_policy_text_and_next_step_come_from_the_canonical_copy(self):
+        from support.knowledge import mock_next_step
+
         procedure = PROCEDURES["BLOCK_CARD"]
-        policy_uri = "s3://fictional-approved/policies/lost-debit-card.md"
-        policy_step = "Confirm the fictional card with the verified caller (retrieved from S3)."
-        initial = {"procedure_action": procedure.action, "source": "Bedrock KB · openai.gpt-oss-20b",
-                   "text": "Verify the caller first.", "sources": [policy_uri]}
-        metadata = load_policy_metadata(procedure).model_dump()
-        advisor = Mock(return_value={**initial, "policy_next_step": policy_step, "procedure_metadata": metadata})
-        advisor.policy_sources = {policy_uri: procedure.action}
-        step = {"action": procedure.action, "text": policy_step, "source": initial["source"], "policy_uri": policy_uri}
-        advisor.next_step.return_value = step
+        advisor, evidence = self.stub_live_evaluation(procedure, suggestion=procedure.action)
+        evidence[procedure.action]["policy_next_step"] = "Unapproved text from the retrieved step."
+        advisor.evaluate.return_value["text"] = "Unapproved model advice."
+        uri = evidence[procedure.action]["uri"]
         path = self.path/"live-guidance.db"
-        with patch.dict("os.environ", {"SUPPORT_KNOWLEDGE_MODE": "bedrock"}):
-            self.client = TestClient(create_app(mode="demo", db=path, key=self.key, tools=self.tools, recommend=advisor))
-        with patch("support.app.mock_next_step") as local_step:
-            self.assertEqual(self.client.get("/api/config").json()["knowledge_mode"], "bedrock")
-            contact = self.start_simulated(procedure.transcript)
-            self.assertEqual(self.client.get("/api/contact/guidance").json()["guidance"], initial)
-            saved = Ledger(path).demo_contact(contact["contact_id"]).guidance
-            self.assertIs(saved["live_policy"], True)
-            self.assertEqual(saved["policy_next_step"], policy_step)
-            pending = self.client.get("/api/contact")
-            self.assertIsNone(pending.json()["next_step"])
-            self.assertNotIn(policy_step, pending.text)
-            advisor.next_step.assert_not_called()
-            self.verify()
-            self.assertEqual(self.state()["next_step"], step)
-            self.assertEqual(self.state()["next_step"], step)
-            self.assertEqual(self.client.get("/api/contact/guidance").json()["guidance"], initial)
-            advisor.next_step.assert_called_once_with(procedure, policy_next_step=policy_step)
-            self.assertIsNone(self.act("BLOCK_CARD", True).json()["next_step"])
+        self.make_live_app(advisor, path=path)
+        contact = self.start_simulated(procedure.transcript)
+        guidance = self.client.get("/api/contact/guidance").json()["guidance"]
+        self.assertEqual(guidance, {
+            "procedure_action": procedure.action, "source": "Approved policy", "sources": [uri],
+            "text": local_guidance(procedure.transcript)["text"],
+            "model_suggestion": {"action": procedure.action,
+                                 "label": load_policy_metadata(procedure).button_label, "source": "Bedrock"},
+        })
+        self.assertTrue(Ledger(path).demo_contact(contact["contact_id"]).guidance["live_policy"])
+        self.assertIsNone(self.state()["next_step"])
+        self.verify()
+        step = {**mock_next_step(procedure), "source": "Approved policy", "policy_uri": uri}
+        self.assertEqual(self.state()["next_step"], step)
+        self.assertEqual(self.state()["next_step"], step)
+        self.assertIsNone(self.act(procedure.action, True).json()["next_step"])
+        advisor.evaluate.assert_called_once_with(procedure.transcript)
+        advisor.next_step.assert_not_called()
 
-            advisor.next_step.reset_mock()
-            advisor.next_step.return_value = {**step, "policy_uri": "s3://other/policies/lost-debit-card.md"}
-            self.start_simulated(procedure.transcript)
-            self.verify()
-            self.assertIsNone(self.state()["next_step"])
-            self.assertIsNone(self.state()["next_step"])
-            advisor.next_step.assert_called_once_with(procedure, policy_next_step=policy_step)
-            self.assertEqual(self.act("BLOCK_CARD", True).status_code, 202)
+    def test_valid_bedrock_suggestion_cannot_choose_or_unlock_the_workflow(self):
+        card, email = (PROCEDURES[action] for action in ("BLOCK_CARD", "CHANGE_EMAIL"))
+        advisor, evidence = self.stub_live_evaluation(card, email, suggestion=email.action)
+        self.make_live_app(advisor)
+        self.start_simulated(card.transcript)
+        guidance = self.client.get("/api/contact/guidance").json()["guidance"]
+        self.assertEqual(guidance["procedure_action"], card.action)
+        self.assertEqual(guidance["sources"], [evidence[card.action]["uri"]])
+        self.assertEqual(guidance["model_suggestion"],
+                         {"action": email.action, "label": load_policy_metadata(email).button_label, "source": "Bedrock"})
+        self.assertEqual(self.state()["procedure"]["action"], card.action)
+        self.verify()
+        self.assertEqual(self.state()["allowed_actions"], [card.action])
+        self.assertEqual(self.act(email.action, True).status_code, 409)
 
-            advisor.next_step.reset_mock()
-            advisor.return_value = {**initial, "procedure_metadata": metadata}
-            self.start_simulated(procedure.transcript)
-            self.verify()
-            self.assertIsNone(self.state()["next_step"])
-            advisor.next_step.assert_not_called()
-            local_step.assert_not_called()
+        for transcript in ("Please block my debit card and change my email address.",
+                           "Please don't block my debit card."):
+            with self.subTest(transcript=transcript), patch.object(self.tools, "call", wraps=self.tools.call) as calls:
+                self.start_simulated(transcript)
+                guidance = self.client.get("/api/contact/guidance").json()["guidance"]
+                self.assertIn("Manual review", guidance["text"])
+                self.assertNotIn("procedure_action", guidance)
+                self.assertEqual(guidance["model_suggestion"]["action"], email.action)
+                state = self.state()
+                self.assertIsNone(state["procedure"])
+                self.assertEqual(state["allowed_actions"], [])
+                self.assertEqual(self.act("START_IVR", state=state).status_code, 409)
+                self.assertEqual(self.act(email.action, True, state=state).status_code, 409)
+                calls.assert_not_awaited()
 
-    def make_live_metadata_app(self, procedure, metadata, *, extra_hits=()):
+    def make_live_metadata_app(self, procedure, metadata, *, extra_hits=(), model_error=None):
         kb, model = Mock(), Mock()
         prefix = "s3://fictional-approved/training/"
         uri = prefix + procedure.policy_filename
         hit = {
             "location": {"type": "S3", "s3Location": {"uri": uri}},
             "content": {"type": "TEXT", "text": (
-                "Verify the caller first.\n\n## After verification\n\nConfirm the requested action."
+                "Verify the caller first.\n\n## After verification\n\nUnapproved retrieved step."
             )},
         }
         if metadata is not None:
@@ -280,37 +346,47 @@ class WorkflowTests(unittest.TestCase):
                 "input": {} if card else {"action": procedure.action}}
         model.converse.return_value = {
             "stopReason": "tool_use",
-            "output": {"message": {"content": [{"text": "Verify this caller first."}, {"toolUse": tool}]}},
+            "output": {"message": {"content": [{"text": "Unapproved model wording."}, {"toolUse": tool}]}},
         }
+        model.converse.side_effect = model_error
         guide = BedrockGuidance(kb, model, "ABCDE01234", policy_prefix=prefix)
-        with patch.dict("os.environ", {"SUPPORT_KNOWLEDGE_MODE": "bedrock"}):
-            self.client = TestClient(create_app(
-                mode="demo", db=self.path/f"{uuid4()}.db", key=self.key, tools=self.tools, recommend=guide,
-            ))
+        self.make_live_app(guide)
         self.start_simulated(procedure.transcript)
+        kb.retrieve.assert_called_once()
+        model.converse.assert_called_once()
         return uri
 
-    def test_live_metadata_labels_and_authorization_for_all_four_workflows(self):
+    def test_live_model_failure_keeps_controls_when_policy_evidence_is_approved(self):
+        procedure = PROCEDURES["BLOCK_CARD"]
+        uri = self.make_live_metadata_app(procedure, load_policy_metadata(procedure).model_dump(),
+                                          model_error=TimeoutError("Advisory inference is unavailable"))
+        guidance = self.client.get("/api/contact/guidance").json()["guidance"]
+        self.assertEqual(guidance["sources"], [uri])
+        self.assertEqual(guidance["source"], "Approved policy")
+        self.assertNotIn("model_suggestion", guidance)
+        self.assertEqual(self.state()["allowed_actions"], ["START_IVR"])
+        self.verify()
+        self.assertEqual(self.state()["allowed_actions"], [procedure.action])
+        self.assertEqual(self.act(procedure.action, True).status_code, 202)
+
+    def test_live_metadata_matches_canonical_approval_for_all_four_workflows(self):
         for action in ("BLOCK_CARD", "BLOCK_ACCOUNT", "CHANGE_PHONE", "CHANGE_EMAIL"):
             procedure = PROCEDURES[action]
-            metadata = {
-                "procedure_name": f"Procedure from S3 for {action}",
-                "button_label": f"Button from S3 for {action}",
-                "confirmation_text": f"Confirmation from S3 for {action}",
-                "action_id": action,
-            }
+            metadata = load_policy_metadata(procedure)
             with self.subTest(action=action), patch.object(self.tools, "call", wraps=self.tools.call) as calls:
-                uri = self.make_live_metadata_app(procedure, metadata)
+                uri = self.make_live_metadata_app(procedure, metadata.model_dump())
                 state = self.state()
-                self.assertEqual(state["procedure"], {
-                    "procedure_name": metadata["procedure_name"], "label": metadata["button_label"],
-                    "confirmation": metadata["confirmation_text"], "action": action, "preview": procedure.preview,
-                })
-                self.assertEqual(self.client.get("/api/contact/guidance").json()["guidance"]["sources"], [uri])
+                self.assertEqual(state["procedure"], procedure.public(metadata))
+                guidance = self.client.get("/api/contact/guidance").json()["guidance"]
+                self.assertEqual(guidance["sources"], [uri])
+                self.assertEqual(guidance["source"], "Approved policy")
+                self.assertEqual(guidance["model_suggestion"]["action"], action)
+                self.assertNotIn("Unapproved model wording.", guidance["text"])
                 self.assertEqual(self.act(action, True, state=state).status_code, 409)
                 self.verify()
                 state = self.state()
                 self.assertEqual(state["next_step"]["policy_uri"], uri)
+                self.assertNotIn("Unapproved retrieved step.", state["next_step"]["text"])
                 wrong_action = "BLOCK_ACCOUNT" if action == "BLOCK_CARD" else "BLOCK_CARD"
                 self.assertEqual(self.act(wrong_action, True, state=state).status_code, 409)
                 self.assertEqual(self.act(action, True, state=state, verification_id="another-proof").status_code, 409)
@@ -328,20 +404,22 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(payload.get("action", "BLOCK_CARD"), action)
                 self.assertEqual(payload["verification_id"], state["verification_id"])
 
-    def test_live_metadata_failures_keep_guidance_without_workflow_controls(self):
+    def test_live_missing_invalid_and_changed_metadata_disable_workflow_controls(self):
         procedure = PROCEDURES["BLOCK_CARD"]
         valid = load_policy_metadata(procedure).model_dump()
         for invalid, extras in (
             (None, ()), ({**valid, "button_label": 123}, ()),
             ({**valid, "action_id": "TRANSFER_FUNDS"}, ()),
             ({**valid, "action_id": "CHANGE_EMAIL"}, ()),
+            ({**valid, "confirmation_text": "Unapproved consent copy"}, ()),
             (valid, ({**valid, "confirmation_text": "Conflicting copy"},)),
         ):
             with self.subTest(invalid=invalid, extras=extras), patch.object(self.tools, "call", wraps=self.tools.call) as calls:
-                uri = self.make_live_metadata_app(procedure, invalid, extra_hits=extras)
+                self.make_live_metadata_app(procedure, invalid, extra_hits=extras)
                 guidance = self.client.get("/api/contact/guidance").json()["guidance"]
-                self.assertEqual(guidance["text"], "Verify this caller first.")
-                self.assertEqual(guidance["sources"], [uri])
+                self.assertIn("Manual review", guidance["text"])
+                self.assertEqual(guidance["sources"], [])
+                self.assertEqual(guidance["model_suggestion"]["label"], valid["button_label"])
                 state = self.state()
                 self.assertIsNone(state["procedure"])
                 self.assertEqual(state["allowed_actions"], [])
@@ -351,10 +429,12 @@ class WorkflowTests(unittest.TestCase):
 
     def test_live_mode_does_not_reuse_old_recommendations_with_unproven_origin(self):
         procedure = PROCEDURES["BLOCK_CARD"]
-        advisor = Mock()
-        for source, uri in (
-            ("Mocked policy", "policies/lost-debit-card.md"),
-            ("Bedrock KB · Nova Lite", "s3://fixture/old/lost-debit-card.md"),
+        advisor, evidence = self.stub_live_evaluation(procedure)
+        current_uri = evidence[procedure.action]["uri"]
+        for source, uri, labelled_live in (
+            ("Approved policy", "policies/lost-debit-card.md", False),
+            ("Bedrock KB · Nova Lite", "s3://fixture/old/lost-debit-card.md", True),
+            ("Bedrock KB · openai.gpt-oss-20b", current_uri, True),
         ):
             with self.subTest(source=source):
                 contact_id = str(uuid4())
@@ -363,21 +443,19 @@ class WorkflowTests(unittest.TestCase):
                 self.assertTrue(ledger.start_demo_contact(contact_id, procedure.transcript))
                 ledger.save_demo_guidance(contact_id, previous="resolving", resolution="ready", guidance={
                     "procedure_action": procedure.action, "text": "Verify the caller.", "source": source, "sources": [uri],
+                    "live_policy": labelled_live, "procedure_metadata": load_policy_metadata(procedure).model_dump(),
                 })
-                with patch.dict("os.environ", {"SUPPORT_KNOWLEDGE_MODE": "bedrock"}):
-                    self.client = TestClient(create_app(mode="demo", db=path, key=self.key, tools=self.tools, recommend=advisor))
+                self.make_live_app(advisor, path=path)
                 claims = jwt.decode(self.credentials["token"], self.key, algorithms=["HS256"], audience=AUDIENCE)
                 claims["contact_id"] = contact_id
                 self.client.headers["Authorization"] = "Bearer " + jwt.encode(claims, self.key, algorithm="HS256")
-                with patch("support.app.local_guidance") as local_policy:
-                    self.assertEqual(self.client.get("/api/contact/guidance").status_code, 503)
-                    state = self.state()
-                    self.assertEqual(state["allowed_actions"], [])
-                    self.assertIsNone(state["procedure"])
-                    self.assertIsNone(state["next_step"])
-                    local_policy.assert_not_called()
+                self.assertEqual(self.client.get("/api/contact/guidance").status_code, 503)
+                state = self.state()
+                self.assertEqual(state["allowed_actions"], [])
+                self.assertIsNone(state["procedure"])
+                self.assertIsNone(state["next_step"])
+        advisor.evaluate.assert_not_called()
         advisor.assert_not_called()
-        advisor.next_step.assert_not_called()
 
     def test_happy_path_and_confirmation(self):
         self.assertIsNone(self.state()["next_step"])
@@ -432,7 +510,9 @@ class WorkflowTests(unittest.TestCase):
         claims = jwt.decode(self.credentials["token"], self.key, algorithms=["HS256"], audience=AUDIENCE)
         claims["permissions"].append(retired.action)
         self.client.headers["Authorization"] = "Bearer " + jwt.encode(claims, self.key, algorithm="HS256")
-        self.assertEqual(self.client.get("/api/contact/guidance").json()["guidance"], old_guidance)
+        response = self.client.get("/api/contact/guidance")
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn(old_guidance["text"], response.text)
         state = self.state()
         self.assertIsNone(state["procedure"])
         self.assertEqual(state["allowed_actions"], [])
@@ -550,7 +630,7 @@ class WorkflowTests(unittest.TestCase):
                                "transcript": PROCEDURES["CHANGE_PHONE"].transcript}).json()
             api.headers["Authorization"] = "Bearer " + contact["token"]
             state = api.get("/api/contact").json()
-            self.assertEqual(state["procedure"]["action"], "CHANGE_PHONE")
+            self.assertIsNone(state["procedure"])
             self.assertEqual(state["allowed_actions"], [])
 
     def test_banking_gateway_sends_all_workflows_to_native_lambda_through_signed_mcp(self):
@@ -679,7 +759,7 @@ class WorkflowTests(unittest.TestCase):
         advisor.next_step.assert_not_called()
         local = TestClient(create_app(mode="demo", db=path, key=self.key, tools=self.tools, recommend=local_guidance))
         local.headers.update({"Authorization": self.client.headers["Authorization"]})
-        self.assertEqual(local.get("/api/contact/guidance").json()["guidance"]["source"], "Mocked policy")
+        self.assertEqual(local.get("/api/contact/guidance").json()["guidance"]["source"], "Approved policy")
 
     def test_scope_and_input(self):
         self.assertEqual(self.act("START_IVR", card_ref="other").status_code, 403)
@@ -730,6 +810,61 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.act("BLOCK_CARD", True).json()["block"], "pending")
         self.now += 2
         self.assertEqual(self.state()["block"], "confirmed")
+
+    def test_unknown_delivery_with_expired_verification_requires_review(self):
+        self.verify()
+        self.tools.drop = "before"
+        self.assertEqual(self.act("BLOCK_CARD", True).status_code, 202)
+        self.now += 301
+        review = self.state()
+        self.assertEqual(review["verification"], "expired")
+        self.assertEqual(review["action_status"]["status"], "review_required")
+        self.assertIsNotNone(review["action_status"]["operation_id"])
+        self.assertIsNone(review["action_status"]["receipt_id"])
+        self.assertEqual(review["retry_delivery"], [])
+        self.assertEqual(review["allowed_actions"], [])
+        self.assertEqual(self.act("BLOCK_CARD", True, state=review).status_code, 409)
+        self.assertEqual(self.act("START_IVR", state=review).status_code, 409)
+
+    def test_transcript_is_redacted_before_storage_and_live_adapter_requests(self):
+        policy = "s3://fictional/policy/lost-debit-card.md"
+        kb, runtime = Mock(), Mock()
+        kb.retrieve.return_value = {"retrievalResults": [{
+            "location": {"type": "S3", "s3Location": {"uri": policy}},
+            "content": {"text": "Verify the caller before blocking the card."},
+        }]}
+        runtime.converse.return_value = {"stopReason": "tool_use", "output": {"message": {"content": [
+            {"text": "Verify the caller first."},
+            {"toolUse": {"name": "block_card", "toolUseId": "advice", "input": {}}},
+        ]}}}
+        recommender = BedrockGuidance(kb, runtime, "ABCDE01234", policy_prefix="s3://fictional/policy/")
+        db = self.path / "privacy.db"
+        with patch.dict("os.environ", {"SUPPORT_KNOWLEDGE_MODE": "bedrock"}):
+            self.client = TestClient(create_app(mode="demo", db=db, key=self.key, tools=self.tools,
+                                                recommend=recommender))
+        secrets = ("4111 1111 1111 1111", "903", "123456", "a fictional secret phrase", "person@example.com")
+        transcript = ("My debit card was stolen. Please block it.\n"
+                      f"Card number: {secrets[0]}; CVV: {secrets[1]}; OTP: {secrets[2]}; "
+                      f"Password: {secrets[3]}; Email: {secrets[4]}")
+        contact = self.start_simulated(transcript)
+        saved = Ledger(db).demo_contact(contact["contact_id"]).transcript
+        query = kb.retrieve.call_args.kwargs["retrievalQuery"]["text"]
+        prompt = json.loads(runtime.converse.call_args.kwargs["messages"][0]["content"][0]["text"])
+        self.assertEqual(contact["transcript"], saved)
+        self.assertEqual(self.state()["transcript"], saved)
+        self.assertEqual(query, saved)
+        self.assertEqual(prompt["transcript"], saved)
+        self.assertIn("My debit card was stolen. Please block it.", saved)
+        self.assertIn("[redacted]", saved)
+        for secret in secrets:
+            self.assertNotIn(secret, saved)
+
+        invalid = self.client.post("/api/demo/contact", json={"contact_id": str(uuid4()),
+                                   "transcript": f"Password: {secrets[3]} " + "x" * 4000})
+        self.assertEqual(invalid.status_code, 422)
+        self.assertNotIn(secrets[3], invalid.text)
+        kb.retrieve.assert_called_once()
+        runtime.converse.assert_called_once()
 
     def test_concurrent_confirmations_create_one_block(self):
         self.verify()
@@ -788,7 +923,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(claims["contact_id"], contact_id)
         guidance = self.client.get("/api/contact/guidance", headers={"Authorization": "Bearer " + contact["token"]})
         self.assertEqual(guidance.json()["contact_id"], contact_id)
-        self.assertEqual(guidance.json()["guidance"]["source"], "Mocked policy")
+        self.assertEqual(guidance.json()["guidance"]["source"], "Approved policy")
 
     def test_duplicate_simulated_id_cannot_replace_another_contacts_transcript(self):
         first_id, second_id = str(uuid4()), str(uuid4())
@@ -803,7 +938,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("token", duplicate.json())
 
         first_guidance = self.client.get("/api/contact/guidance", headers={"Authorization": "Bearer " + first["token"]})
-        self.assertEqual(first_guidance.json()["guidance"]["source"], "Mocked policy")
+        self.assertEqual(first_guidance.json()["guidance"]["source"], "Approved policy")
         second_guidance = self.client.get(f"/api/contact/guidance?contact_id={first_id}", headers=second_headers)
         self.assertEqual(second_guidance.json(), {"contact_id": second_id, "guidance": None})
 
@@ -817,13 +952,48 @@ class WorkflowTests(unittest.TestCase):
         self.assertIsNone(state["next_step"])
         self.assertEqual(self.act("BLOCK_CARD", True).status_code, 403)
 
-    def test_missing_next_step_policy_does_not_hold_up_confirmed_rep_action(self):
+    def test_missing_approved_step_keeps_mutation_ineligible(self):
         self.verify()
+        verified = self.state()
         with patch("support.app.mock_next_step", side_effect=FileNotFoundError()):
             state = self.state()
             self.assertIsNone(state["next_step"])
-            self.assertEqual(state["allowed_actions"], ["BLOCK_CARD"])
-            self.assertEqual(self.act("BLOCK_CARD", True, state=state).status_code, 202)
+            self.assertEqual(state["allowed_actions"], [])
+            self.assertNotIn("confirmation_id", state["procedure"])
+            self.assertEqual(self.act("BLOCK_CARD", True, state=verified).status_code, 409)
+
+    def test_confirmation_must_match_contact_proof_and_current_policy_copy(self):
+        self.assertNotIn("confirmation_id", self.state()["procedure"])
+        self.verify()
+        state = self.state()
+        self.assertEqual(self.act("BLOCK_CARD", True, state=state, confirmation_id=None).status_code, 409)
+        self.assertEqual(self.act("BLOCK_CARD", True, state=state, confirmation_id="0" * 64).status_code, 409)
+        changed_step = {**state["next_step"], "text": "Confirm the fictional card and the scope of the block."}
+        with patch("support.app.mock_next_step", return_value=changed_step):
+            self.assertNotEqual(state["procedure"]["confirmation_id"], self.state()["procedure"]["confirmation_id"])
+            self.assertEqual(self.act("BLOCK_CARD", True, state=state).status_code, 409)
+
+        self.start_simulated("Please block my debit card.")
+        self.verify()
+        self.assertEqual(self.act("BLOCK_CARD", True,
+                                  confirmation_id=state["procedure"]["confirmation_id"]).status_code, 409)
+        with self.bank.transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs WHERE kind='block'").fetchone()[0], 0)
+
+    def test_worker_does_not_send_if_approved_copy_changes_after_reservation(self):
+        self.verify()
+        state = self.state()
+        changed_step = {**state["next_step"], "text": "Changed instruction after the rep confirmed."}
+        with patch("support.app.mock_next_step", side_effect=[state["next_step"], changed_step]):
+            accepted = self.act("BLOCK_CARD", True, state=state)
+        self.assertEqual(accepted.status_code, 202)
+        result = accepted.json()["action_status"]
+        self.assertEqual(result["status"], "review_required")
+        queued = Ledger(self.path / "support.db").outbox(result["operation_id"])
+        self.assertIsNotNone(queued.approval_fingerprint)
+        self.assertEqual(queued.status, "review_required")
+        with self.bank.transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs WHERE kind='block'").fetchone()[0], 0)
 
     def test_live_mode_checks_connect_assignment_even_on_click(self):
         class Assignment:
@@ -833,7 +1003,7 @@ class WorkflowTests(unittest.TestCase):
                     raise PermissionError()
                 return "session"
             def guidance(self, session):
-                return {"suggested_actions": ["START_IVR"]}
+                raise AssertionError("The contact screen must not depend on assistant prose")
         server = Assignment()
         with tempfile.TemporaryDirectory() as d, patch.dict("os.environ", {"POLICY_S3_PREFIX": "s3://fictional/policy/",
                                                                           "WORKFLOW_GATEWAY_MODE": "banking"}):
@@ -844,6 +1014,12 @@ class WorkflowTests(unittest.TestCase):
                           permissions=["START_IVR", "BLOCK_CARD", "CHANGE_EMAIL"],iat=now,exp=now+60)
             api.headers["Authorization"] = "Bearer " + jwt.encode(claims,self.key,algorithm="HS256")
             start = {"action": "START_IVR", "contact_id": "id", "card_ref": "card"}
+            self.assertIsNone(api.get("/api/contact/guidance").json()["guidance"])
+            self.assertEqual(api.get("/api/contact").json()["allowed_actions"], [])
+            self.assertEqual(api.post("/api/contact/actions", json=start).status_code, 409)
+            claims["policy_action"] = "BLOCK_CARD"
+            api.headers["Authorization"] = "Bearer " + jwt.encode(claims,self.key,algorithm="HS256")
+            self.assertEqual(api.get("/api/contact/guidance").json()["guidance"]["source"], "Approved policy")
             self.assertEqual(api.post("/api/contact/actions", json=start).status_code, 202)
             self.now += 2
             state = api.get("/api/contact").json()

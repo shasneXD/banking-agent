@@ -91,8 +91,9 @@ def load_policy_metadata(procedure: Procedure) -> ProcedureMetadata | None:
 _CARD = r"(?:debit\s+|credit\s+)?cards?"
 _DEBIT_CARD = r"debit\s+cards?"
 _CREDIT_CARD = r"credit\s+cards?"
+_NON_CARD_OBJECT = r"(?:payments?|transactions?|applications?|charges?|subscriptions?|bills?|statements?)"
 _CARD_TARGET = (
-    fr"{_CARD}(?!\w|\s+(?:account\s+)?(?:payments?|transactions?|applications?|charges?|subscriptions?|bills?|statements?)\b)"
+    fr"{_CARD}(?!\w|\s+(?:account\s+)?{_NON_CARD_OBJECT}\b)"
     r"(?:\s+account)?"
 )
 _ACCOUNT = r"(?:bank\s+|checking\s+|savings\s+)?accounts?"
@@ -186,6 +187,66 @@ def match_procedure(transcript):
         ("CHANGE_EMAIL", _CHANGE_EMAIL.search(words)),
     ) if matched]
     return PROCEDURES[matches[0]] if len(matches) == 1 else None
+
+
+_REQUEST_LEAD = r"(?:(?:i|we)\s+(?:want|need|would like)\s+to\s+|(?:can|could|would|will)\s+you\s+)?(?:please\s+)?"
+_REQUEST_START = _CANCEL_START + _REQUEST_LEAD
+_ONE_CARD = fr"(?:debit\s+|credit\s+)?card\b(?!\s+(?:account\s+)?{_NON_CARD_OBJECT}\b)(?:\s+account\b)?"
+_ONE_ACCOUNT = r"(?:bank\s+|checking\s+|savings\s+)?account\b(?!\s+(?:access|login|payments?|transactions?)\b)"
+_ONE_EMAIL = r"e-?mail(?:\s+(?:address|id))?\b(?!\s+(?:addresses|ids)\b)"
+
+_UNSUITABLE_REQUEST = re.compile(
+    r"\b(?:if|unless|provided that|on condition that|as long as|in case|only (?:when|after)|until)\b"
+    r"|\b(?:hypothetical(?:ly)?|suppose|imagine|pretend|assuming|considering|thinking about|for example)\b"
+    r"|\b(?:how (?:to|do|can|could|would|should)|what (?:happens|would happen)|(?:can|could|would|should) (?:i|we))\b"
+    r"|\b(?:do (?:i|we) (?:need|have) to|is (?:it possible|there a way) to)\b"
+    r"|\b(?:please|(?:can|could|would|will) you) (?:tell|explain|show|advise)\b"
+    r"|\b(?:say|said|says|told|asked|reported|mentioned|wrote|reads)\s*"
+    r"(?:[:,'\"“‘]|\bthis:|\b(?:that|me to|us to|the following|as follows)\b)"
+    r"|\b(?:he|she|they|the (?:caller|customer|rep|agent))\s+(?:said|says|told|asked|reported|mentioned|wrote)\b"
+    r"|(?:^|[\n.!?;])\s*(?:agent|rep|representative):"
+    r"|\b(?:on behalf of|someone else's|never mind|changed my mind|forget (?:it|that)|hold off|not yet)\b"
+    r"|\b(?:don't|do not)(?:\s+(?:proceed|do (?:it|that|anything))\b|(?=[.!?;]|$))"
+    fr"|\b(?:found|recovered)\s+(?:it|(?:my|our|the)\s+{_ONE_CARD})\b"
+    fr"|\b(?:or|rather than|instead of)\s+(?:{_BLOCK}|{_CANCEL}|{_CHANGE}|{_ADD_NEW})\b"
+    fr"|\b(?:card|account|number|address)\s+(?:and|or)\s+{_OWNER}(?:other\s+)?"
+    fr"(?:{_CARD}|{_ACCOUNT}|{_PHONE_NUMBER}|{_EMAIL})\b"
+)
+
+_OWN_CARD_LOSS = re.compile(
+    fr"{_CANCEL_START}(?:(?:i|we)\s+(?:have\s+)?(?:just\s+)?"
+    fr"(?:lost|misplaced|can't find|cannot find)\s+(?:my|our)\s+{_ONE_CARD}"
+    fr"|(?:my|our)\s+{_ONE_CARD}\s+(?:is|was|has been|got|went)\s+(?:lost|missing|misplaced|stolen)\b)"
+)
+
+
+def _requested_contact_change(target, verb):
+    return re.compile(
+        fr"{_REQUEST_START}{verb}\s+{_OWNER}{target}\b"
+        fr"|{_CANCEL_START}(?:i|we)\s+have\s+(?:a|an)\s+new\s+{target}\b[.,;\n]\s*"
+        fr"{_REQUEST_LEAD}{_CHANGE}\s+(?:it|that)\b"
+    )
+
+
+_EXPLICIT_REQUESTS = {
+    "BLOCK_CARD": re.compile(fr"{_REQUEST_START}(?:temporarily\s+)?(?:{_BLOCK}|{_CANCEL})\s+{_OWNER}{_ONE_CARD}"),
+    "BLOCK_ACCOUNT": re.compile(fr"{_REQUEST_START}{_BLOCK}\s+{_OWNER}{_ONE_ACCOUNT}"),
+    "CHANGE_PHONE": _requested_contact_change(_PHONE_NUMBER, fr"(?:{_CHANGE}|{_ADD_NEW})"),
+    "CHANGE_EMAIL": _requested_contact_change(_ONE_EMAIL, _CHANGE),
+}
+
+
+def eligible_procedure(transcript):
+    """Require a clear request before offering controls in the synthetic demo."""
+    candidate = match_procedure(transcript)
+    if candidate is None:
+        return None
+    words = re.sub(r"[^\S\n]+", " ", transcript.casefold().replace("’", "'"))
+    if _UNSUITABLE_REQUEST.search(words):
+        return None
+    explicit = _EXPLICIT_REQUESTS[candidate.action].search(words)
+    own_lost_card = candidate.action == "BLOCK_CARD" and _OWN_CARD_LOSS.search(words)
+    return candidate if explicit or own_lost_card else None
 
 
 def demo_scenarios(*, include_labels=True):

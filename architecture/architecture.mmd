@@ -2,12 +2,14 @@
 flowchart TB
     CALL["Simulated caller transcript<br/>Fictional customer input"]:::mock
     UI["React rep workspace<br/>Review, authenticate, confirm · LIVE LOCAL"]:::local
-    API["Python API · LIVE LOCAL<br/>Checks rep and contact scope,<br/>verification and explicit confirmation"]:::local
-    LEDGER[("API SQLite request ledger<br/>LIVE LOCAL")]:::store
+    API["Python API · LIVE LOCAL<br/>Owns policy eligibility and copy<br/>Checks verification and confirmation"]:::local
+    LEDGER[("SQLite reservation and outbox<br/>One local transaction")]:::store
+    WORKER["Dispatch and reconciliation worker<br/>Stable operation ID · LIVE LOCAL"]:::local
 
     CALL --> UI
     UI <-->|"Contact ID, transcript, rep actions<br/>Cited guidance and validated controls"| API
     API <-->|"Scope, guidance and operation state"| LEDGER
+    LEDGER <-->|"Claim delivery and record authoritative outcome"| WORKER
 
     subgraph PROBE["Sapiens.Bedrock.Probe"]
         S3[("Private S3 · LIVE<br/>Four fictional policies and metadata sidecars")]:::aws
@@ -16,12 +18,13 @@ flowchart TB
         S3 -->|"Index policy documents"| KB
     end
 
-    API <-->|"Transcript query<br/>Cited excerpts and policy metadata"| KB
-    API <-->|"Transcript, policy, tool schemas<br/>Advisory proposal"| MODEL
+    API <-->|"Minimized transcript query<br/>Cited excerpts and policy metadata"| KB
+    API <-->|"Minimized transcript, policy, tool schemas<br/>Read-only action suggestion"| MODEL
 
     LOCAL["Python MCP server · LOCAL OPTION<br/>Loopback Streamable HTTP"]:::local
     LOCAL_DB[("Mock workflow receipts<br/>LOCAL SQLITE OPTION")]:::store
     API <-->|"Scoped requests<br/>Status and confirmed receipt"| LOCAL
+    WORKER <-->|"Delivery and receipt checks"| LOCAL
     LOCAL <-->|"Mock operation records"| LOCAL_DB
 
     subgraph LAB["Sapiens Nova Lite Lab"]
@@ -36,6 +39,7 @@ flowchart TB
     end
 
     API <-->|"Scoped MCP calls · AWS IAM / SigV4"| GW
+    WORKER <-->|"Delivery and receipt checks · AWS IAM / SigV4"| GW
     SF["Salesforce and IVR · MOCKED<br/>Verification and fictional banking effects"]:::mock
     FN <-->|"In-process mock calls"| SF
     LOCAL <-->|"In-process mock calls"| SF

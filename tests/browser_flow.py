@@ -80,13 +80,14 @@ def contact_flow(page, url, verification, result, action, transcript):
     assert str(UUID(contact_id)) == contact_id
     assert request["transcript"] == transcript
     expect(page.get_by_text(transcript, exact=True)).to_be_visible()
-    expect(page.get_by_text("Mocked policy", exact=True)).to_be_visible()
+    expect(page.get_by_text("Approved policy", exact=True)).to_be_visible()
 
     token = page.evaluate("JSON.parse(sessionStorage.getItem('training-contact')).token")
     headers = {"Authorization": f"Bearer {token}"}
     state = page.request.get(url + "/api/contact", headers=headers).json()
     procedure = state["procedure"]
     assert procedure["action"] == action
+    assert procedure.get("confirmation_id") is None
     assert state["next_step"] is None
     if action == "BLOCK_CARD":
         assert procedure["label"] == "Block Card"
@@ -109,7 +110,10 @@ def contact_flow(page, url, verification, result, action, transcript):
             "verification_id": None, "confirmed": True}
     early = page.request.post(url + "/api/contact/actions", headers=headers, data=body)
     assert early.status == 409
-    verify.click()
+    with page.expect_request(lambda req: req.url.endswith("/api/contact/actions") and req.method == "POST") as started:
+        verify.click()
+    assert started.value.post_data_json["action"] == "START_IVR"
+    assert "confirmation_id" not in started.value.post_data_json
     expect(page.get_by_role("status").first).to_have_text("Pending")
     expect(next_step).to_have_count(0)
     if verification == "failed":
@@ -122,21 +126,24 @@ def contact_flow(page, url, verification, result, action, transcript):
     expect(submit).to_be_disabled()
     text, policy_uri = NEXT_STEPS[action]
     expect(next_step.get_by_text(text, exact=True)).to_be_visible()
-    expect(next_step.get_by_text("Mocked Bedrock response", exact=True)).to_be_visible()
+    expect(next_step.get_by_text("Approved policy", exact=True)).to_be_visible()
     expect(next_step.get_by_text(policy_uri, exact=True)).to_be_visible()
     authenticated = page.request.get(url + "/api/contact", headers=headers).json()
     assert authenticated["next_step"] == {"action": action, "text": text,
-                                            "source": "Mocked Bedrock response", "policy_uri": policy_uri}
+                                            "source": "Approved policy", "policy_uri": policy_uri}
     body["verification_id"] = authenticated["verification_id"]
+    confirmation_id = authenticated["procedure"]["confirmation_id"]
+    assert len(confirmation_id) == 64
     cross_action = next(other for other in ACTIONS if other != action)
     mismatch = page.request.post(url + "/api/contact/actions", headers=headers, data={**body, "action": cross_action})
     assert mismatch.status in (403, 409)
     unconfirmed = page.request.post(url + "/api/contact/actions", headers=headers, data={**body, "confirmed": False})
     assert unconfirmed.status == 422
+    assert page.request.post(url + "/api/contact/actions", headers=headers, data=body).status == 409
     confirmation.check()
     with page.expect_request(lambda req: req.url.endswith("/api/contact/actions") and req.method == "POST") as submitted:
         submit.click()
-    assert submitted.value.post_data_json["action"] == action
+    assert submitted.value.post_data_json == {**body, "confirmation_id": confirmation_id}
     expect(action_group.get_by_role("status")).to_have_text("Pending")
     page.reload()
     expect(action_group.get_by_role("status")).to_have_text(result.capitalize())
@@ -163,6 +170,7 @@ def contact_flow(page, url, verification, result, action, transcript):
         expect(page.get_by_role("status").first).to_have_text("Not started")
         expect(page.get_by_text("No approved policy matched this simulated contact.", exact=True)).to_be_visible()
         expect(action_group).to_have_count(0)
+        expect(verify).to_have_count(0)
         expect(next_step).to_have_count(0)
 
 
@@ -179,12 +187,26 @@ def procedure_metadata_flow(page, url):
                      action_status={"status": status, "receipt_id": receipt if status == "confirmed" else None})
         route.fulfill(json=state)
 
+    def serve_guidance(route):
+        advice = route.fetch().json()
+        advice["guidance"]["model_suggestion"] = {"action": "CHANGE_PHONE", "label": "Change Phone Number",
+                                                    "source": "Fixture model", "text": "Undisplayed model prose"}
+        route.fulfill(json=advice)
+
     page.route(url + "/api/contact", serve_state)
+    page.route(url + "/api/contact/guidance", serve_guidance)
     page.goto(url)
     page.get_by_label("Simulated caller transcript").fill(TRANSCRIPTS["BLOCK_CARD"])
     page.get_by_role("button", name="Start simulated contact").click()
     expect(page.get_by_role("status").first).to_have_text("Authenticated")
-    expect(page.get_by_text("Mocked policy", exact=True)).to_be_visible()
+    expect(page.get_by_text("Approved policy", exact=True)).to_be_visible()
+    suggestion = page.get_by_role("region", name="Model suggestion (advisory)")
+    expect(suggestion.get_by_text("Change Phone Number", exact=True)).to_be_visible()
+    expect(suggestion.get_by_text("Fixture model", exact=True)).to_be_visible()
+    expect(suggestion.get_by_role("button")).to_have_count(0)
+    expect(page.get_by_text("Undisplayed model prose", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="Change Phone Number", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="Authenticate", exact=True)).to_have_count(0)
     group = page.get_by_role("group", name="Requested action")
     expect(group).to_have_count(0)
 
@@ -193,8 +215,16 @@ def procedure_metadata_flow(page, url):
     expect(group.get_by_role("heading", name="Fixture procedure", exact=True)).to_be_visible()
     action = group.get_by_role("button", name="Fixture action", exact=True)
     first = group.get_by_role("checkbox", name="First confirmation copy", exact=True)
+    expect(first).to_be_disabled()
+    expect(action).to_be_disabled()
+    procedure = {**procedure, "confirmation_id": "a" * 64}
+    expect(first).to_be_enabled()
     first.check()
     expect(action).to_be_enabled()
+    procedure = {**procedure, "confirmation_id": "b" * 64}
+    expect(first).not_to_be_checked()
+    expect(action).to_be_disabled()
+    first.check()
     procedure = {**procedure, "confirmation": "Revised confirmation copy"}
     revised = group.get_by_role("checkbox", name="Revised confirmation copy", exact=True)
     expect(revised).to_be_visible()
@@ -250,7 +280,7 @@ def scenario(browser, verification, result, cases, *, check_metadata=False):
                     page = browser.new_page()
                     try:
                         procedure_metadata_flow(page, url)
-                        print("Passed browser metadata flow: missing, changed confirmation, read-only receipt")
+                        print("Passed browser metadata flow: advisory isolation, confirmation binding, read-only receipt")
                     finally:
                         page.close()
             finally:

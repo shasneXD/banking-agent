@@ -1,15 +1,23 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {createRoot} from 'react-dom/client';
-import {appendRequestTrace, contactApi, fetchWithTrace, showVerify} from './adapter.js';
+import {appendRequestTrace, contactApi, fetchWithTrace} from './adapter.js';
 import {RequestTrace} from './RequestTrace.jsx';
 import './style.css';
 
 const trainingKey = 'training-contact';
+const REVIEW_POLL_INTERVAL = 30000;
 let trainingKnowledgeMode;
 const labels = {
   not_started: 'Not started', pending: 'Pending', authenticated: 'Authenticated',
-  failed: 'Failed', expired: 'Expired', confirmed: 'Confirmed',
+  failed: 'Failed', expired: 'Expired', confirmed: 'Confirmed', review_required: 'Review required',
 };
+
+function rememberTraining({contact_id, token}) {
+  const saved = {contact_id, token};
+  try { sessionStorage.setItem(trainingKey, JSON.stringify(saved)); } catch {}
+  return saved;
+}
+
 function WorkspaceHeader({demo}) {
   const guidanceMode = demo && {local: 'Local policy', bedrock: 'Bedrock policy'}[trainingKnowledgeMode];
   return <header><div className="brand"><span className="mark" aria-hidden="true">≋</span> Banking support</div>
@@ -41,7 +49,7 @@ function TrainingStart({debugTracing, initialTraces}) {
       }, onTrace);
       if (!response.ok) throw new Error('Unable to start the simulated contact. Try again.');
       const saved = await response.json();
-      sessionStorage.setItem(trainingKey, JSON.stringify(saved));
+      rememberTraining(saved);
       mountTraining(saved, debugTracing, nextTraces);
     } catch (failure) {
       setError(failure.message);
@@ -51,7 +59,7 @@ function TrainingStart({debugTracing, initialTraces}) {
 
   return <main><WorkspaceHeader demo />
     <section className="heading"><div><h1>Call workspace</h1>
-      <p className="contact" id="transcript-instructions">Type or paste a fictional caller transcript to find the relevant policy guidance.</p></div></section>
+      <p className="contact" id="transcript-instructions">Type or paste a fictional caller transcript to find policy guidance. Some values may be redacted before processing.</p></div></section>
     <section className="caller">
       <form className="training-form" onSubmit={start}>
         <label htmlFor="training-transcript">Simulated caller transcript</label>
@@ -85,7 +93,7 @@ function ProcedureAction({procedure, result, allowed, retry, demo, onSubmit}) {
         onChange={event => setConfirmed(event.target.checked)} /> {procedure.confirmation}</label>
       <button disabled={!allowed || !confirmed} onClick={() => {
         setConfirmed(false);
-        void onSubmit(procedure.action, confirmed);
+        void onSubmit(procedure.action, confirmed, procedure.confirmation_id);
       }}>
         {retry ? retryLabel : procedure.label}
       </button>
@@ -107,7 +115,10 @@ function Panel({session, demo, newCall, debugTracing, initialTraces}) {
   const posting = useRef(false);
   const mutationStatus = state?.action_status?.status;
   const verificationStatus = state?.verification;
-  const stopStatusPolling = demo && (
+  const mutationReview = mutationStatus === 'review_required';
+  const reviewRequired = mutationReview || verificationStatus === 'review_required';
+  const slowGuidancePolling = !demo && reviewRequired;
+  const stopStatusPolling = demo && !reviewRequired && (
     mutationStatus === 'confirmed' || mutationStatus === 'failed' ||
     (mutationStatus !== 'pending' && (verificationStatus === 'failed' || verificationStatus === 'expired'))
   );
@@ -115,6 +126,7 @@ function Panel({session, demo, newCall, debugTracing, initialTraces}) {
   useEffect(() => {
     if (stopStatusPolling) return;
     const controller = new AbortController();
+    const delay = reviewRequired ? REVIEW_POLL_INTERVAL : 1700;
     let timer;
     async function poll() {
       const version = generation.current;
@@ -128,18 +140,21 @@ function Panel({session, demo, newCall, debugTracing, initialTraces}) {
         }
       } catch (e) {
         if (!controller.signal.aborted && version === generation.current) {
-          setError(e.message); setState(null);
+          setError(e.message);
+          if (!reviewRequired) setState(null);
         }
       } finally {
-        if (!controller.signal.aborted) timer = setTimeout(poll, 1700);
+        if (!controller.signal.aborted) timer = setTimeout(poll, delay);
       }
     }
-    poll();
+    if (reviewRequired) timer = setTimeout(poll, delay);
+    else poll();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [api, session, stopStatusPolling]);
+  }, [api, session, stopStatusPolling, reviewRequired]);
 
   useEffect(() => {
     const controller = new AbortController();
+    const delay = slowGuidancePolling ? REVIEW_POLL_INTERVAL : 5000;
     let timer;
     async function pollGuidance() {
       try {
@@ -149,30 +164,40 @@ function Panel({session, demo, newCall, debugTracing, initialTraces}) {
       } catch (e) {
         if (!controller.signal.aborted) { setGuidance(null); setGuidanceError(e.message); }
       } finally {
-        if (!controller.signal.aborted && !demo) timer = setTimeout(pollGuidance, 5000);
+        if (!controller.signal.aborted && !demo) timer = setTimeout(pollGuidance, delay);
       }
     }
-    pollGuidance();
+    if (slowGuidancePolling) timer = setTimeout(pollGuidance, delay);
+    else pollGuidance();
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [api, session, demo]);
+  }, [api, session, demo, slowGuidancePolling]);
 
   const procedure = state?.procedure;
   const action = procedure?.action;
-  const nextStep = state?.next_step;
+  const modelSuggestion = guidance?.model_suggestion;
+  const confirmationId = typeof procedure?.confirmation_id === 'string' && procedure.confirmation_id.length === 64
+    ? procedure.confirmation_id : null;
+  const can = action => !reviewRequired && !busy && state?.allowed_actions.includes(action);
+  const canConfirm = !procedure?.read_only && verificationStatus === 'authenticated' && !!confirmationId && can(action);
+  const nextStep = reviewRequired ? null : state?.next_step;
+  const operationId = mutationReview ? state?.action_status?.operation_id : state?.verification_id;
+  const reviewReference = typeof operationId === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(operationId)
+    ? operationId : null;
   const confirmationKey = procedure && JSON.stringify([
     state.card_ref, state.verification_id, state.verification, procedure.action, procedure.procedure_name,
-    procedure.label, procedure.confirmation, procedure.preview, procedure.read_only,
+    procedure.label, procedure.confirmation, procedure.preview, procedure.read_only, confirmationId, reviewRequired,
   ]);
 
-  async function submit(requestedAction, confirmed = false) {
+  async function submit(requestedAction, confirmed = false, presentedConfirmationId = null) {
     const isMutation = requestedAction !== 'START_IVR';
-    if (posting.current || !state?.allowed_actions.includes(requestedAction) ||
-        (isMutation && (procedure?.read_only || requestedAction !== action || !confirmed))) return;
+    if (!procedure || procedure.read_only || posting.current || !can(requestedAction) ||
+        (isMutation && (!canConfirm || requestedAction !== action || !confirmed || presentedConfirmationId !== confirmationId))) return;
     posting.current = true; generation.current++; setBusy(true); setError('');
     try {
       const next = await api('/actions', {
         action: requestedAction, contact_id: session.contactId, card_ref: state.card_ref,
         verification_id: state.verification_id, confirmed: isMutation && confirmed,
+        ...(isMutation ? {confirmation_id: confirmationId} : {}),
       });
       if (next.contact_id !== session.contactId) throw new Error('The active contact changed');
       setState(next);
@@ -183,18 +208,24 @@ function Panel({session, demo, newCall, debugTracing, initialTraces}) {
     }
   }
 
-  const can = action => !busy && state?.allowed_actions.includes(action);
   const retry = action => state?.retry_delivery.includes(action);
   return <main><WorkspaceHeader demo={demo} />
     <section className="heading"><div><h1>Call workspace</h1>
       <p className="contact">Contact {session.contactId}</p></div>
       {demo && <button className="secondary" onClick={newCall} disabled={busy}>New training call</button>}</section>
-    {demo && <section className="caller"><h2>Simulated caller transcript</h2><blockquote>{session.transcript}</blockquote></section>}
+    {demo && <section className="caller"><h2>Simulated caller transcript</h2>
+      {typeof session.transcript === 'string' ? <blockquote>{session.transcript}</blockquote> : <p>Transcript unavailable for this contact.</p>}
+    </section>}
     <div className="columns"><section><h2>Policy guidance</h2>
       <p>{guidance?.text || guidanceError || (demo && guidanceLoaded
         ? 'No approved policy matched this simulated contact.' : 'Waiting for cited guidance for this contact…')}</p>
       {guidance?.source && <small className="guidance-source">{guidance.source}</small>}
       {guidance?.sources?.map((source, index) => <small key={index}>{source}</small>)}
+      {modelSuggestion && <div className="model-suggestion" role="region" aria-labelledby="model-suggestion-heading">
+        <h3 id="model-suggestion-heading">Model suggestion (advisory)</h3>
+        <p>{modelSuggestion.label}</p>
+        {modelSuggestion.source && <small>{modelSuggestion.source}</small>}
+      </div>}
       <div aria-live="polite">
         {nextStep && <div className="verified-next-step" role="region" aria-labelledby="verified-next-step-heading">
           <h3 id="verified-next-step-heading">Next step after verification</h3>
@@ -206,11 +237,15 @@ function Panel({session, demo, newCall, debugTracing, initialTraces}) {
     <section><h2>Representative actions</h2>
       {state && <>{(!demo || action === 'BLOCK_CARD') && <small>Card reference · {state.card_ref}</small>}
         <div className="row"><h3>Caller verification</h3><span role="status">{labels[state.verification]}</span></div>
-        {(demo || showVerify(state, guidance)) && <button disabled={!can('START_IVR')} onClick={() => submit('START_IVR')}>
+        {procedure && !procedure.read_only && (demo || verificationStatus !== 'not_started' || can('START_IVR')) &&
+          <button disabled={!can('START_IVR')} onClick={() => submit('START_IVR')}>
           {retry('START_IVR') ? 'Retry verification delivery' : 'Authenticate'}</button>}
         {procedure && <ProcedureAction key={confirmationKey} procedure={procedure} result={state.action_status}
-          allowed={can(action)} retry={retry(action)} demo={demo} onSubmit={submit} />}
-        {!state.workflow_reachable && <p role="status">Waiting for the workflow service to confirm its status.</p>}
+          allowed={canConfirm} retry={retry(action)} demo={demo} onSubmit={submit} />}
+        {reviewRequired ? <div className="workflow-review" role="status">
+          <p>Escalate this request for review. Wait for a resolution before submitting it again.</p>
+          {reviewReference && <p>Operation reference <code>{reviewReference}</code></p>}
+        </div> : !state.workflow_reachable && <p role="status">Waiting for the workflow service to confirm its status.</p>}
       </>}
       {!state && !error && <p>Checking contact permissions…</p>}
       {error && <p role="alert">{error}</p>}
@@ -229,7 +264,7 @@ function mount(session, demo = false, {debugTracing = false, initialTraces = []}
 function close() { revision++; root.render(<main><h1>Waiting for an assigned call</h1></main>); }
 
 function newTrainingCall(debugTracing, initialTraces = []) {
-  sessionStorage.removeItem(trainingKey);
+  try { sessionStorage.removeItem(trainingKey); } catch {}
   root.render(<TrainingStart key={++revision} debugTracing={debugTracing} initialTraces={initialTraces} />);
 }
 
@@ -241,12 +276,22 @@ function mountTraining(saved, debugTracing, initialTraces) {
 async function training(debugTracing) {
   let traces = [];
   let saved;
-  try { saved = JSON.parse(sessionStorage.getItem(trainingKey)); } catch {}
+  try {
+    const previous = JSON.parse(sessionStorage.getItem(trainingKey));
+    if (typeof previous?.contact_id === 'string' && typeof previous?.token === 'string') {
+      saved = rememberTraining(previous);
+    }
+  } catch {}
   if (saved) {
     const response = await fetchWithTrace('/api/contact',
       {headers: {Authorization: 'Bearer ' + saved.token}, cache: 'no-store'},
       debugTracing ? entry => { traces = appendRequestTrace(traces, entry); } : undefined);
-    if (response.ok) return mountTraining(saved, debugTracing, traces);
+    if (response.ok) {
+      const current = await response.json();
+      if (current.contact_id === saved.contact_id) {
+        return mountTraining({...saved, transcript: current.transcript}, debugTracing, traces);
+      }
+    }
   }
   newTrainingCall(debugTracing, traces);
 }

@@ -265,6 +265,107 @@ class KnowledgeTests(unittest.TestCase):
         self.kb_stub.assert_no_pending_responses()
         self.nova_stub.assert_no_pending_responses()
 
+    def test_evaluate_separates_sanitized_retrieval_evidence_and_advisory_selection(self):
+        card_step = "Confirm the fictional card block with the caller."
+        email_uri = POLICY_PREFIX + PROCEDURES["CHANGE_EMAIL"].policy_filename
+        card_excerpt = "Verify the caller before blocking the card."
+        email_excerpt = "Verify the caller before changing the email address."
+        transcript = f"{DEFAULT_TRANSCRIPT} Card number: 4111-1111-1111-1111"
+        clean = f"{DEFAULT_TRANSCRIPT} Card number: [redacted]"
+        self.stub_retrieve([
+            self.passage(POLICY_URI, f"{card_excerpt}\n\n## After verification\n{card_step}", CARD_METADATA),
+            self.passage(email_uri, email_excerpt, CARD_METADATA),
+            self.passage("s3://another-bucket/training/change-phone-number.md", "Verify the caller first."),
+        ], transcript=clean, multi_policy=True)
+        self.stub_converse([{"text": "Untrusted model wording."}, self.tool_response("block_card", {})], {
+            "messages": [{"role": "user", "content": [{"text": json.dumps({
+                "transcript": clean,
+                "approved_policy_excerpts": [
+                    {"procedure": "BLOCK_CARD", "policy_excerpt": card_excerpt},
+                    {"procedure": "CHANGE_EMAIL", "policy_excerpt": email_excerpt},
+                ],
+            })}]}],
+            "toolConfig": ANY,
+        })
+        recommend = BedrockGuidance(self.kb, self.nova, "ABCDE01234", policy_prefix=POLICY_PREFIX)
+        self.assertEqual(recommend.evaluate(transcript), {
+            "source": recommend.source,
+            "suggested_action": "BLOCK_CARD",
+            "advice_available": True,
+            "evidence": {
+                "BLOCK_CARD": {"uri": POLICY_URI, "procedure_metadata": CARD_METADATA, "policy_next_step": card_step},
+                "CHANGE_EMAIL": {"uri": email_uri, "procedure_metadata": None, "policy_next_step": None},
+            },
+        })
+        self.kb_stub.assert_no_pending_responses()
+        self.nova_stub.assert_no_pending_responses()
+
+    def test_evaluate_keeps_policy_when_a_model_times_out(self):
+        self.stub_retrieve([self.passage(POLICY_URI, "Verify first.", CARD_METADATA)], multi_policy=True)
+        runtime = Mock()
+        runtime.converse.side_effect = TimeoutError("Untrusted provider details")
+        recommend = BedrockGuidance(self.kb, runtime, "ABCDE01234", policy_prefix=POLICY_PREFIX)
+        self.assertEqual(recommend.evaluate(DEFAULT_TRANSCRIPT), {
+            "source": recommend.source, "suggested_action": None, "advice_available": False,
+            "evidence": {"BLOCK_CARD": {
+                "uri": POLICY_URI, "procedure_metadata": CARD_METADATA, "policy_next_step": None,
+            }},
+        })
+        runtime.converse.assert_called_once()
+        self.kb_stub.assert_no_pending_responses()
+
+    def test_evaluate_distinguishes_normal_abstention_from_rejected_advice(self):
+        recommend = BedrockGuidance(self.kb, self.nova, "ABCDE01234", policy_prefix=POLICY_PREFIX)
+        for content, stop, available in (
+            ([{"text": "No matching request."}], "end_turn", True),
+            ([self.tool_response("block_card", {})], "end_turn", False),
+            ([self.tool_response("apply_demo_action", {"action": "CHANGE_EMAIL"})], "tool_use", False),
+            ([self.tool_response("block_card", {"card_ref": "untrusted"})], "tool_use", False),
+            ([self.tool_response("block_card", {})], "guardrail_intervened", False),
+        ):
+            with self.subTest(stop=stop, content=content):
+                self.stub_retrieve([self.passage(POLICY_URI, "Verify first.", CARD_METADATA)], multi_policy=True)
+                self.stub_converse(content, {"messages": ANY, "toolConfig": ANY}, stop=stop)
+                self.assertEqual(recommend.evaluate(DEFAULT_TRANSCRIPT), {
+                    "source": recommend.source, "suggested_action": None, "advice_available": available,
+                    "evidence": {"BLOCK_CARD": {
+                        "uri": POLICY_URI, "procedure_metadata": CARD_METADATA, "policy_next_step": None,
+                    }},
+                })
+        self.kb_stub.assert_no_pending_responses()
+        self.nova_stub.assert_no_pending_responses()
+
+    def test_evaluate_supports_a_single_approved_policy(self):
+        self.stub_retrieve([self.passage(POLICY_URI, "Verify first.", CARD_METADATA)])
+        self.stub_converse([self.tool_response("block_card", {})], {"messages": ANY, "toolConfig": ANY})
+        recommend = BedrockGuidance(self.kb, self.nova, "ABCDE01234", POLICY_URI)
+        self.assertEqual(recommend.evaluate(DEFAULT_TRANSCRIPT), {
+            "source": recommend.source, "suggested_action": "BLOCK_CARD", "advice_available": True,
+            "evidence": {"BLOCK_CARD": {
+                "uri": POLICY_URI, "procedure_metadata": CARD_METADATA, "policy_next_step": None,
+            }},
+        })
+        self.kb_stub.assert_no_pending_responses()
+        self.nova_stub.assert_no_pending_responses()
+
+    def test_evaluate_skips_inference_if_no_approved_policy_survives(self):
+        self.stub_retrieve([self.passage("s3://another-bucket/training/lost-debit-card.md", "Verify first.")],
+                           multi_policy=True)
+        recommend = BedrockGuidance(self.kb, self.nova, "ABCDE01234", policy_prefix=POLICY_PREFIX)
+        no_evidence = {"source": recommend.source, "suggested_action": None, "advice_available": False, "evidence": {}}
+        self.assertEqual(recommend.evaluate(DEFAULT_TRANSCRIPT), no_evidence)
+        self.assertEqual(recommend.evaluate("4111-1111-1111-1111"), no_evidence)
+        self.kb_stub.assert_no_pending_responses()
+        self.nova_stub.assert_no_pending_responses()
+
+    def test_evaluate_does_not_treat_retrieval_failure_as_advisory_failure(self):
+        self.kb_stub.add_client_error("retrieve", service_error_code="AccessDeniedException")
+        recommend = BedrockGuidance(self.kb, self.nova, "ABCDE01234", policy_prefix=POLICY_PREFIX)
+        with self.assertRaises(ClientError):
+            recommend.evaluate(DEFAULT_TRANSCRIPT)
+        self.kb_stub.assert_no_pending_responses()
+        self.nova_stub.assert_no_pending_responses()
+
     def test_multi_policy_uses_approved_rep_text_when_proposal_has_no_text(self):
         recommend = BedrockGuidance(self.kb, self.nova, "ABCDE01234", policy_prefix=POLICY_PREFIX)
         self.stub_retrieve([self.passage(POLICY_URI, "Verify the fictional cardholder first.")], multi_policy=True)

@@ -94,7 +94,3 @@ export function contactApi(getToken, onTrace) {
     return response.json();
   };
 }
-
-export function showVerify(state, guidance) {
-  return guidance?.suggested_actions?.includes('START_IVR') || state?.verification !== 'not_started';
-}

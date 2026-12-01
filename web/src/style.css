@@ -22,6 +22,8 @@ section.caller{background:#e4efea;margin-bottom:18px}.caller h2{font-size:.85rem
   resize: vertical;
 }
 .guidance-source{margin-bottom:6px;font-weight:600}
+.model-suggestion { margin-top: 18px; padding: 12px 0 0; border-top: 1px solid #d5dfdc; }
+.model-suggestion p { margin: 4px 0; }
 .verified-next-step {
   margin-top: 18px;
   padding: 14px 16px;
@@ -30,6 +32,15 @@ section.caller{background:#e4efea;margin-bottom:18px}.caller h2{font-size:.85rem
   background: #e4efea;
 }
 .verified-next-step p { margin: 6px 0 10px; }
+.workflow-review {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-left: 3px solid #af6d20;
+  background: #fdf2e2;
+  color: #5e3c1e;
+}
+.workflow-review p { margin: 0; overflow-wrap: anywhere; }
+.workflow-review p + p { margin-top: 6px; }
 .action-preview{overflow-wrap:anywhere}
 .request-trace {
   margin-top: 18px;
